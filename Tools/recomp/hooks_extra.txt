@@ -38,3 +38,9 @@ BreakLowerActiveDSPchannel__FUc 801A4980
 # LM-45 (0.3.14): the European double-buffered frame end; marks the last frame as picked up, then the translated body
 # runs (Source/hle/hle_vi.cpp). Behaviour documented by the LM PC port (docs/PAL_PARITY.md, "Frame presentation").
 palfn_80007844 80007844
+# PS3: the matrix uploads to the GPU pipe, native (Source/hle/hle_perf.cpp). PSMTXConcat stays translated:
+# its native version measured several times slower on the console.
+WriteMTXPS4x3 801FE804
+WriteMTXPS3x3from3x4 801FE838
+WriteMTXPS3x3 801FE86C
+WriteMTXPS4x2 801FE898
