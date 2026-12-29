@@ -20,6 +20,28 @@
 #include <map>
 #include <unordered_map>
 
+#ifdef LM_PS3
+// Where the time goes inside the parser: markers for the sampling profiler (runtime/prof.cpp, "render thread") and a few counters.
+#include "runtime/log.h"
+extern volatile uint32_t g_lmRtFn;
+namespace {
+struct LmMark {
+    uint32_t old;
+    explicit LmMark(uint32_t v) : old(g_lmRtFn) { g_lmRtFn = v; }
+    void set(uint32_t v) { g_lmRtFn = v; }
+    ~LmMark() { g_lmRtFn = old; }
+};
+uint32_t s_lmHits, s_lmRecords, s_lmUncached, s_lmHashKiB, s_lmHashes, s_lmDecoded, s_lmCached, s_lmFrame;
+}
+#define LM_MARK(v) LmMark lmMark(v)
+#define LM_MARK_SET(v) lmMark.set(v)
+#define LM_COUNT(x) (x)
+#else
+#define LM_MARK(v)
+#define LM_MARK_SET(v)
+#define LM_COUNT(x)
+#endif
+
 namespace gx {
 
 #if defined(LM_PS3)
@@ -68,6 +90,8 @@ void fatal(const char* fmt, ...) {
 }
 
 uint64_t hashBytes(const void* data, size_t n, uint64_t seed) {
+    LM_MARK(10);
+    LM_COUNT((s_lmHashes++, s_lmHashKiB += uint32_t((n + 1023) >> 10)));
     // 64-bit multiply/xor-shift hash over 8-byte words; not cryptographic.
     // Four independent lanes over 32-byte blocks, so the multiplies overlap
     // instead of forming one dependency chain (textures are hashed each frame).
@@ -242,6 +266,9 @@ void resetState() {
     (void)be;
 }
 
+void onVertexStateChange();  // Source/gxrsx: small draws can be merged across these changes
+extern int g_lmHardReg;
+
 void writeBP(uint32_t value) {
     uint32_t reg = value >> 24;
     uint32_t data = value & 0xFFFFFF;
@@ -297,7 +324,13 @@ void writeBP(uint32_t value) {
         break;
     }
     if (g.bp[reg] != data) {
-        onStateChange();
+        // Only the alpha of TEV register C0, to a value a vertex colour can carry?
+        if (reg == BP_TEV_REG + 2 && !((g.bp[reg] ^ data) & ~0x7FF000u) && ((data >> 12) & 0x7FF) <= 255) {
+            onVertexStateChange();
+        } else {
+            g_lmHardReg = int(reg);
+            onStateChange();
+        }
         g.bp[reg] = data;
     }
     if (reg == BP_COPY_DST) g.copyDest = physToPtr(data << 5);
@@ -352,14 +385,20 @@ void writeXF(uint16_t addr, uint32_t count, const uint32_t* words) {
         uint32_t v = words[i];
         if (addr < XF_MEM_WORDS) {
             if (g.xfMem[addr] != v) {
-                onStateChange();
+                onVertexStateChange();
                 g.xfMem[addr] = v;
                 markXfMemDirty(addr);
             }
         } else if (addr >= XF_REG_BASE && addr < XF_REG_BASE + XF_REG_COUNT) {
             uint32_t r = addr - XF_REG_BASE;
             if (g.xfReg[r] != v) {
-                onStateChange();
+                // channel colours and matrix indices only matter to the vertex transform
+                if ((r >= XFR_AMB0 && r <= XFR_MAT0 + 1) || r == XFR_MATIDX_A || r == XFR_MATIDX_B) {
+                    onVertexStateChange();
+                } else {
+                    g_lmHardReg = int(0x100 + r);
+                    onStateChange();
+                }
                 g.xfReg[r] = v;
             }
         }
@@ -958,6 +997,8 @@ static void dlRecordPrimitive(uint8_t opcode, const uint8_t* p, uint32_t count, 
 static struct DlEntry* s_dlRec = 0;  // the display list being recorded into the cache
 
 static const uint8_t* decodeVertices(uint8_t opcode, const uint8_t* p, uint32_t count, const VtxLayout& L, int vat) {
+    LM_MARK(7);
+    LM_COUNT(s_lmDecoded += count);
     s_vertsLoaded += count;
     static DecSetup s_setup[8];
     DecSetup& S = s_setup[vat];
@@ -983,6 +1024,7 @@ static const uint8_t* decodeVertices(uint8_t opcode, const uint8_t* p, uint32_t 
 // Commands 0x20/0x28/0x30/0x38: XF memory loaded from an element of array
 // 12-15 (position, normal, texture matrices, lights).
 static void loadIndexedXF(uint8_t op, uint32_t idx, uint32_t v) {
+    LM_MARK(18);
     uint32_t addr = v & 0xFFF, cnt = (v >> 12) + 1;
     int slot = 12 + ((op - 0x20) >> 3);
     const uint8_t* src = arrayElem(slot, idx);
@@ -1268,6 +1310,7 @@ static uint32_t dlCheckedFrame(const void*) { return g_displayFrames; }
 #endif
 
 static bool dlReusable(DlEntry& e, const uint8_t* data, uint32_t size) {
+    LM_MARK(6);
     if (!e.valid || e.size != size) return false;
     if (!e.stateOnly && (e.vcdLo != g.cpVcdLo || e.vcdHi != g.cpVcdHi)) return false;
     for (int v = 0; v < 8; v++)
@@ -1349,6 +1392,7 @@ static bool dlCompileState(DlEntry& e, const uint8_t* p, uint32_t size) {
 }
 
 static void dlReplayState(const DlEntry& e) {
+    LM_MARK(17);
     { std::vector<StateOp>::const_iterator xe_i29 = e.ops.begin(); for (; xe_i29 != e.ops.end(); ++xe_i29) { const StateOp& s = *xe_i29; {
         switch (s.type) {
         case 0x08: writeCP(s.reg, s.v); break;
@@ -1382,13 +1426,25 @@ void callDisplayList(const uint8_t* data, uint32_t size) {
         return;
     }
     DlEntry& e = dlLookup(data);
+#ifdef LM_PS3
+    if (g_displayFrames - s_lmFrame >= 120) {
+        lm_log("[dl] %u frames: lists %u cached, %u recorded, %u not cached | verts %u from cache, %u decoded | %u hashes, %u KiB",
+               unsigned(g_displayFrames - s_lmFrame), s_lmHits, s_lmRecords, s_lmUncached, s_lmCached, s_lmDecoded,
+               s_lmHashes, s_lmHashKiB);
+        s_lmFrame = g_displayFrames;
+        s_lmHits = s_lmRecords = s_lmUncached = s_lmHashKiB = s_lmHashes = s_lmDecoded = s_lmCached = 0;
+    }
+#endif
     if (e.skip) {
+        LM_COUNT(s_lmUncached++);
         e.skip--;
         runCommands(data, size);
         return;
     }
     if (dlReusable(e, data, size)) {
         GX_CORE_PART_NEXT(CP_DL_DRAW);
+        LM_MARK(8);
+        LM_COUNT((s_lmHits++, s_lmCached += e.verts));
         if (e.stateOnly) {
             dlReplayState(e);
             e.misses = 0;
@@ -1398,7 +1454,10 @@ void callDisplayList(const uint8_t* data, uint32_t size) {
         { std::vector<DlRun>::iterator xe_i30 = e.runs.begin(); for (; xe_i30 != e.runs.end(); ++xe_i30) { DlRun& r = *xe_i30; {
             const uint32_t nidx = uint32_t(r.idx.size());
             // lines widened on the CPU need their indices there, as streamed vertices
-            if (arena && nidx && (r.cls != PRIM_LINES || platformGeometryShaders()) &&
+            // Runs of a few vertices (each particle is a cached list of one quad) are copied, not drawn from the arena:
+            // merging small draws needs their vertices in the batch, and moving them there from the arena rebuilt the
+            // whole index list, with two allocations, for every particle.
+            if (arena && nidx && r.nverts > 8 && (r.cls != PRIM_LINES || platformGeometryShaders()) &&
                 (r.arena.gen == arenaGeneration() ||
                  arenaUpload(&r.verts[0], r.nverts, r.stride, &r.idx[0], nidx, r.arena)))
                 appendArena(r.cls, r.fmt, r.stride, r.arena, r.nverts, nidx, &r.verts[0]);
@@ -1412,6 +1471,8 @@ void callDisplayList(const uint8_t* data, uint32_t size) {
     }
     // (re)record; a list that keeps changing is left alone for a while
     GX_CORE_PART_NEXT(CP_DL_RECORD);
+    LM_MARK(9);
+    LM_COUNT(s_lmRecords++);
     if (e.valid || e.size) e.misses++;
     if (batchUsesArena()) flushBatch();  // the batch may still read the runs about to be dropped
     s_dlCacheBytes -= e.bytes;

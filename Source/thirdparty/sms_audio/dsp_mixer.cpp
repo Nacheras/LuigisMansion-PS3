@@ -10,12 +10,28 @@
 // The PS3's gcc 4.1.1 is C++03: static_assert as a sized typedef (asserts below are namespace-scope).
 #define static_assert(cond, msg) typedef char lm_static_assert_line_##__LINE__[(cond) ? 1 : -1]
 extern "C" char* getenv(const char*);  // no getenv on PS3: the platform layer reads lm_env.txt (as on Xbox)
+#include "../../runtime/log.h"
 #endif
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+// LM360 PS3: the mixing loops run on the PPU's vector unit (VMX / AltiVec): 8 samples per instruction instead of
+// one 64-bit multiply and variable shift (both very slow on the PPU) per sample. Results are the same bit for bit
+// (checked against the scalar code on a big-endian PowerPC). LM_AUDIO_VMX=0 in lm_env.txt goes back to scalar.
+#if defined(__ALTIVEC__)
+#include <altivec.h>
+#undef vector
+#undef bool
+#undef pixel
+#define LM_MIX_VMX 1
+typedef __vector signed short vs16;
+typedef __vector signed int vs32;
+typedef __vector unsigned int vu32;
+#endif
+#define LM_ALIGN16 __attribute__((aligned(16)))
 
 namespace {
 
@@ -110,7 +126,11 @@ const uint32_t kAdpcmDefault[16] = {
 	0x1068f738, 0x12c0f704, 0x1400f400, 0x0800f800, 0x0400fc00, 0xfc000400, 0xfc000000, 0xf8000000,
 };
 
+#if defined(LM_SPU)
+enum { kBuses = 12, kMaxN = 160, kDirectPcm = 0x21 };  // local store is small; a subframe is 80 samples
+#else
 enum { kBuses = 12, kMaxN = 1024, kDirectPcm = 0x21 };
+#endif
 
 // Oscillator sources (JAudio's noteOnOsc: program 0xF0 + type). They have no
 // wave data; the DSP synthesises one period every 32 output samples at ratio
@@ -181,7 +201,9 @@ struct State {
 	int16_t coef[16][2];
 	port_dspmix_aram_fn aram;
 	Decoder dec[64];
-	int32_t bus[kBuses][kMaxN];
+	int32_t bus[kBuses][kMaxN] LM_ALIGN16;
+	bool vmx; // vector mixing (LM_AUDIO_VMX)
+	int16_t coefv[64][8] LM_ALIGN16; // the resampler's four taps per phase, padded to a vector
 	port_dspmix_mram_fn mram;
 	uint32_t fxBuffer[4];
 	uint32_t fxLength[4];
@@ -199,6 +221,9 @@ struct State {
 	bool trace;
 	uint32_t traceTick;
 	bool warnedSource;
+	// LM360 PS3: the sound is being made on an SPU (ps3/spu_mix_ppu.cpp); here only what the game reads back from
+	// the voice blocks is advanced (positions, volumes, end flags): no decoding, filtering, mixing or effects.
+	bool dry;
 } g;
 
 void build_default_resampler()
@@ -271,6 +296,39 @@ void apply_class_gain(const Voice& v, int32_t* src, int n)
 }
 
 const uint8_t* aram(uint32_t addr) { return g.aram ? g.aram(addr) : NULL; }
+
+// ---------------------------------------------------------------------------
+// LM360 PS3: where the mixer's time goes. One line in lm360.log every 2000 subframes (5 s of sound).
+#if defined(LM_PS3)
+inline uint32_t tb() { uint32_t t; __asm__ __volatile__("mftb %0" : "=r"(t)); return t; }
+struct Stats {
+	uint32_t total, fx, source, filters, sends, out;
+	uint32_t afc, ring, other, sendCount, ramps, pan, scalar, subframes;
+} st;
+#define LM_T0(x) const uint32_t x = tb()
+#define LM_ADD(field, x) st.field += tb() - x
+#define LM_COUNT(field) st.field++
+void report_stats()
+{
+	if (++st.subframes < 2000)
+		return;
+	const uint32_t voices = st.afc + st.ring + st.other;
+	const uint32_t t      = st.total ? st.total : 1;
+	// time base: 79.8 MHz
+	lm_log("[mix] v3 vmx %d | %u us a subframe, %u voices a subframe (afc %u ring %u other %u, pan %u) | "
+	       "source %u%% sends %u%% filters %u%% fx %u%% out %u%% | %u sends a voice, %u%% ramps, %u scalar",
+	       g.vmx ? 1 : 0, (unsigned)(st.total / 79.8 / 2000), voices / 2000, st.afc / 2000, st.ring / 2000,
+	       st.other / 2000, st.pan / 2000, (unsigned)(100ull * st.source / t), (unsigned)(100ull * st.sends / t),
+	       (unsigned)(100ull * st.filters / t), (unsigned)(100ull * st.fx / t), (unsigned)(100ull * st.out / t),
+	       voices ? st.sendCount / voices : 0, st.sendCount ? (unsigned)(100ull * st.ramps / st.sendCount) : 0,
+	       st.scalar);
+	memset(&st, 0, sizeof st);
+}
+#else
+#define LM_T0(x)
+#define LM_ADD(field, x)
+#define LM_COUNT(field)
+#endif
 
 // ---------------------------------------------------------------------------
 // Source decoding (one sample at a time; ADPCM frames are 16 samples).
@@ -567,6 +625,131 @@ MIX_INLINE int32_t afc_pull(const AfcVoice& a, uint32_t& idx, int32_t& h1, int32
 	return s;
 }
 
+#if LM_MIX_VMX
+// LM360 PS3: AFC voices (the sound effects) in two passes instead of one sample at a time: first decode this
+// subframe's source samples, frame by frame, into a buffer; then resample from the buffer on the vector unit.
+// The [mix] log showed decode + resample at 70 % of the mixer. Same results and same decoder state as
+// resample_afc, which still handles the rare cases (a one-shot wave ending inside this subframe).
+enum { kRun = 2048 };
+
+// afc_pull `count` times (the voice does not end in here) into out.
+void afc_run(const AfcVoice& a, int16_t* out, uint32_t count, Decoder& d)
+{
+	uint32_t idx = d.idx, frame = d.frame, fbase = d.fbase;
+	int32_t h1 = d.h1, h2 = d.h2;
+	const uint8_t* fptr = d.fptr;
+	int32_t r[16];
+	while (count) {
+		if (idx >= a.endPos) { // loop (as in afc_pull)
+			idx = a.loopStart & ~15u;
+			h1  = a.loopYN1;
+			h2  = a.loopYN2;
+			while (idx < a.loopStart) {
+				afc_decode(idx, a.base, a.fbytes, h1, h2, frame, fptr, fbase);
+				idx++;
+			}
+		}
+		const uint32_t f = idx >> 4, k = idx & 15;
+		uint32_t m       = 16 - k;
+		if (m > count)
+			m = count;
+		if (m > a.endPos - idx)
+			m = a.endPos - idx;
+		if (frame != f + 1 || fbase != a.base) {
+			fptr  = aram(a.base + f * a.fbytes);
+			frame = f + 1;
+			fbase = a.base;
+		}
+		const uint8_t* p = fptr;
+		if (!p) {
+			for (uint32_t j = 0; j < m; j++)
+				*out++ = 0;
+		} else {
+			// (r << scale) << 11 as one multiply: a shift by a register is microcoded on the PPU
+			const int32_t mul = (int32_t)(1u << ((p[0] >> 4) + 11));
+			const int pi      = p[0] & 0xF;
+			const int32_t c0 = g.coef[pi][0], c1 = g.coef[pi][1];
+			if (a.fbytes == 9) {
+				for (int j = 0; j < 8; j++) {
+					const uint32_t b = p[1 + j];
+					r[2 * j]         = ((int8_t)b >> 4) * mul;
+					r[2 * j + 1]     = ((int32_t)(b << 28) >> 28) * mul;
+				}
+			} else {
+				for (int j = 0; j < 4; j++) {
+					const uint32_t b = p[1 + j];
+					r[4 * j]         = ((int32_t)(b << 24) >> 30) * 4 * mul;
+					r[4 * j + 1]     = ((int32_t)(b << 26) >> 30) * 4 * mul;
+					r[4 * j + 2]     = ((int32_t)(b << 28) >> 30) * 4 * mul;
+					r[4 * j + 3]     = ((int32_t)(b << 30) >> 30) * 4 * mul;
+				}
+			}
+			for (uint32_t j = k; j < k + m; j++) {
+				const int32_t x = sat16((r[j] + c0 * h1 + c1 * h2) >> 11);
+				h2              = h1;
+				h1              = x;
+				*out++          = (int16_t)x;
+			}
+		}
+		idx += m;
+		count -= m;
+	}
+	d.idx   = idx;
+	d.h1    = h1;
+	d.h2    = h2;
+	d.frame = frame;
+	d.fptr  = fptr;
+	d.fbase = fbase;
+}
+
+// false: not handled here, nothing changed.
+bool resample_afc_block(const AfcVoice& a, Decoder& d, uint32_t step, int32_t* out, int n)
+{
+	if (!g.vmx || d.ended || (n & 3) || n > kMaxN || ((uintptr_t)out & 15))
+		return false;
+	const uint64_t last = (uint64_t)d.frac + (uint64_t)step * (uint32_t)n;
+	if (last >= (uint64_t)(kRun - 8) << 16)
+		return false;
+	const uint32_t need = (uint32_t)last >> 16;
+	if (!(a.looping && a.loopStart < a.endPos) && (d.idx > a.endPos || need > a.endPos - d.idx))
+		return false;
+	int16_t buf[kRun + 16] LM_ALIGN16; // the window (4), then the new samples
+	for (int i = 0; i < 4; i++)
+		buf[i] = d.win[i];
+	afc_run(a, buf + 4, need, d);
+
+	union { uint8_t b[16]; __vector unsigned char v; } halves = { { 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 } },
+	    even = { { 0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27 } },
+	    odd  = { { 4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31 } };
+	const vs32 zero = vec_splat_s32(0);
+	const vu32 sh   = vec_splat_u32(15);
+	uint32_t pos    = d.frac;
+	for (int k = 0; k < n; k += 4) {
+		vs32 m[2];
+		for (int h = 0; h < 2; h++) {
+			const int16_t* s0 = buf + (pos >> 16);
+			const int16_t* c0 = g.coefv[(pos >> 10) & 63];
+			pos += step;
+			const int16_t* s1 = buf + (pos >> 16);
+			const int16_t* c1 = g.coefv[(pos >> 10) & 63];
+			pos += step;
+			// four samples from an unaligned position, for two output samples
+			const vs16 x0 = vec_perm(vec_ld(0, (const vs16*)s0), vec_ld(14, (const vs16*)s0), vec_lvsl(0, (const short*)s0));
+			const vs16 x1 = vec_perm(vec_ld(0, (const vs16*)s1), vec_ld(14, (const vs16*)s1), vec_lvsl(0, (const short*)s1));
+			const vs16 x  = vec_perm(x0, x1, halves.v);
+			const vs16 c  = vec_perm(vec_ld(0, (const vs16*)c0), vec_ld(0, (const vs16*)c1), halves.v);
+			m[h]          = vec_msum(x, c, zero); // two partial sums per output sample
+		}
+		const vs32 sum = vec_add(vec_perm(m[0], m[1], even.v), vec_perm(m[0], m[1], odd.v));
+		vec_st(vec_sra(sum, sh), 0, (vs32*)(out + k));
+	}
+	for (int i = 0; i < 4; i++)
+		d.win[i] = buf[need + i];
+	d.frac = (uint32_t)last & 0xFFFF;
+	return true;
+}
+#endif
+
 int resample_afc(Decoder& d, const Voice& v, int32_t* out, int n)
 {
 	const uint32_t step = (uint32_t)v.ratio << 4;
@@ -578,6 +761,10 @@ int resample_afc(Decoder& d, const Voice& v, int32_t* out, int n)
 	a.looping   = v.looping != 0;
 	a.loopYN1   = v.loopYN1;
 	a.loopYN2   = v.loopYN2;
+#if LM_MIX_VMX
+	if (resample_afc_block(a, d, step, out, n))
+		return n;
+#endif
 	const int16_t* const res = g.res;
 	uint32_t frac = d.frac, idx = d.idx, frame = d.frame, fbase = d.fbase;
 	int32_t w0 = d.win[0], w1 = d.win[1], w2 = d.win[2], w3 = d.win[3], h1 = d.h1, h2 = d.h2;
@@ -718,6 +905,76 @@ int resample(Decoder& d, const Voice& v, int32_t* out, int n)
 
 
 
+// ---------------------------------------------------------------------------
+// LM360 PS3 (dry run): what pull() and resample() do to the positions, without any sample.
+MIX_INLINE void pull_dry(Decoder& d, const Voice& v)
+{
+	if (d.ended) {
+		d.tail++;
+		return;
+	}
+	if (v.sourceType == kDirectPcm && g.mram) {
+		if (d.remaining == 0) {
+			d.ended = true;
+			return;
+		}
+		d.remaining--;
+		if (!d.rwrapped && d.rpos >= (v.endPosition >> 16)) {
+			d.rwrapped = true;
+			d.rbase    = v.loopStart;
+			d.rpos     = 0;
+		}
+		d.rpos++;
+		return;
+	}
+	if (v.sourceType == kDirectPcm) {
+		const uint32_t ring = v.endPosition >> 16;
+		if (d.remaining == 0 || !ring) {
+			d.ended = true;
+			d.tail  = 1;
+			return;
+		}
+		if (d.remaining != 0xFFFFFFFFu)
+			d.remaining--;
+		if (d.idx >= ring)
+			d.idx = 0;
+		d.idx++;
+		return;
+	}
+	if (d.idx >= v.endPosition) {
+		if (v.looping && v.loopStart < v.endPosition) {
+			d.idx = v.loopStart;
+		} else {
+			d.ended = true;
+			d.tail  = 1;
+			return;
+		}
+	}
+	d.idx++;
+}
+
+int advance(Decoder& d, const Voice& v, int n)
+{
+	if (is_oscillator(v.sourceType)) {
+		d.phase = (d.phase + ((uint32_t)v.ratio << 5) * (uint32_t)n) & ((1u << 22) - 1);
+		return n;
+	}
+	const uint32_t step = (uint32_t)v.ratio << 4;
+	uint32_t frac = d.frac;
+	int k;
+	for (k = 0; k < n; k++) {
+		if (d.ended && d.tail > 2)
+			break;
+		frac += step;
+		while (frac >= 0x10000) {
+			frac -= 0x10000;
+			pull_dry(d, v);
+		}
+	}
+	d.frac = frac;
+	return k;
+}
+
 // The voice filters the microcode runs on a voice's resampled samples before
 // any send, in its order: the one-pole distance low-pass, then the biquad.
 // Both follow Dolphin's Zelda HLE (ApplyLowPassFilter, ApplyBiquadFilter),
@@ -734,12 +991,22 @@ void low_pass(Voice& v, bool reset, int32_t* src, int n)
 {
 	int32_t yn1 = reset ? 0 : v.lpHist[0], xn1 = reset ? 0 : v.lpHist[1];
 	const int32_t coeff = (uint16_t)v.lowPass; // 9.7
-	for (int k = 0; k < n; k++) {
-		const int32_t xn0 = sat16(src[k]);
-		const int32_t yn0 = (int32_t)sat16((int32_t)((((int64_t)(xn0 - xn1) * coeff) >> 7) + yn1));
-		src[k]            = yn0;
-		yn1               = yn0;
-		xn1               = xn0;
+	if (coeff <= 32767) { // LM360 PS3: the product fits in 32 bits (the usual case)
+		for (int k = 0; k < n; k++) {
+			const int32_t xn0 = sat16(src[k]);
+			const int32_t yn0 = sat16((((xn0 - xn1) * coeff) >> 7) + yn1);
+			src[k]            = yn0;
+			yn1               = yn0;
+			xn1               = xn0;
+		}
+	} else {
+		for (int k = 0; k < n; k++) {
+			const int32_t xn0 = sat16(src[k]);
+			const int32_t yn0 = (int32_t)sat16((int32_t)((((int64_t)(xn0 - xn1) * coeff) >> 7) + yn1));
+			src[k]            = yn0;
+			yn1               = yn0;
+			xn1               = xn0;
+		}
 	}
 	v.lpHist[0] = (int16_t)yn1;
 	v.lpHist[1] = (int16_t)xn1;
@@ -757,7 +1024,8 @@ void biquad(Voice& v, int32_t* src, int n)
 	const int32_t b1 = v.iir[0], b2 = v.iir[1], a1 = v.iir[2], a2 = v.iir[3];
 	for (int k = 0; k < n; k++) {
 		const int32_t xn0 = sat16(src[k]);
-		const int64_t acc = (int64_t)b1 * xn1 + (int64_t)b2 * xn2 + (int64_t)a1 * yn1 + (int64_t)a2 * yn2;
+		// LM360 PS3: each product is int16 x int16 (32-bit multiply); only the sum needs 64 bits.
+		const int64_t acc = (int64_t)(b1 * xn1) + (int64_t)(b2 * xn2) + (int64_t)(a1 * yn1) + (int64_t)(a2 * yn2);
 		const int64_t q   = acc >> 15;
 		const int32_t yn0 = q < -32768 ? -32768 : q > 32767 ? 32767 : (int32_t)q;
 		src[k]            = yn0;
@@ -830,10 +1098,99 @@ struct Ramp {
 	}
 };
 
-void mix_slot(int32_t* bus, const int32_t* src, int n, int32_t cur, int32_t tgt, int shift)
+// A voice's samples ready to be sent to the buses. For the vector path they are split once per voice into
+// lo = the sample saturated to s16 and hi = the rest, so that lo * vol + hi * vol is the exact sample * vol with
+// 16 x 16 -> 32 multiplies (the resampler's overshoot goes a little past s16; hi is nearly always all zero).
+struct Src {
+	const int32_t* s;
+	int n;
+	bool vec, over; // vector path usable; hi is not all zero
+#if LM_MIX_VMX
+	vs16 lo[kMaxN / 8], hi[kMaxN / 8];
+#endif
+};
+
+void prepare_src(Src& p, const int32_t* src, int n)
 {
-	if (cur == 0 && tgt == 0)
+	p.s    = src;
+	p.n    = n;
+	p.vec  = false;
+	p.over = false;
+#if LM_MIX_VMX
+	if (!g.vmx || (n & 7) || ((uintptr_t)src & 15))
 		return;
+	const vs32 zero = vec_splat_s32(0);
+	vs32 mn = zero, mx = zero;
+	vs16 any = vec_splat_s16(0);
+	for (int k = 0; k < n; k += 8) {
+		const vs32 x0 = vec_ld(0, (const vs32*)(src + k)), x1 = vec_ld(16, (const vs32*)(src + k));
+		mn = vec_min(mn, vec_min(x0, x1));
+		mx = vec_max(mx, vec_max(x0, x1));
+		const vs16 lo = vec_packs(x0, x1);
+		const vs16 hi = vec_packs(vec_sub(x0, vec_unpackh(lo)), vec_sub(x1, vec_unpackl(lo)));
+		p.lo[k / 8] = lo;
+		p.hi[k / 8] = hi;
+		any = vec_or(any, hi);
+	}
+	int32_t r[8] LM_ALIGN16;
+	vec_st(mn, 0, (vs32*)r);
+	vec_st(mx, 16, (vs32*)r);
+	for (int i = 0; i < 4; i++)
+		if (r[i] < -65535 || r[4 + i] > 65534)
+			return; // out of the vector path's exact range: scalar
+	p.vec  = true;
+	p.over = !vec_all_eq(any, vec_splat_s16(0));
+#endif
+}
+
+#if LM_MIX_VMX
+// bus[k] += (src[k] * vol[k]) >> shift for 8 samples.
+inline __attribute__((always_inline)) void vmx_add8(int32_t* bus, vs16 lo, vs16 hi, bool over, vs16 vol, vu32 sh)
+{
+	vs32 e = vec_mule(lo, vol), o = vec_mulo(lo, vol); // samples 0,2,4,6 and 1,3,5,7
+	if (over) {
+		e = vec_add(e, vec_mule(hi, vol));
+		o = vec_add(o, vec_mulo(hi, vol));
+	}
+	const vs32 a = vec_sra(vec_mergeh(e, o), sh), b = vec_sra(vec_mergel(e, o), sh);
+	vec_st(vec_add(vec_ld(0, (vs32*)bus), a), 0, (vs32*)bus);
+	vec_st(vec_add(vec_ld(16, (vs32*)bus), b), 16, (vs32*)bus);
+}
+#endif
+
+void mix_slot(int32_t* bus, const Src& p, int32_t cur, int32_t tgt, int shift)
+{
+	if (g.dry || (cur == 0 && tgt == 0))
+		return;
+	const int32_t* src = p.s;
+	const int n        = p.n;
+	LM_COUNT(sendCount);
+	if (cur != tgt)
+		LM_COUNT(ramps);
+#if LM_MIX_VMX
+	if (p.vec && cur >= -32768 && cur <= 32767 && tgt >= -32768 && tgt <= 32767 && !((uintptr_t)bus & 15)) {
+		union { uint32_t u[4]; vu32 v; } us = { { (uint32_t)shift, (uint32_t)shift, (uint32_t)shift, (uint32_t)shift } };
+		const vu32 sh = us.v;
+		if (cur == tgt) {
+			union { int16_t s[8]; vs16 v; } uv;
+			for (int i = 0; i < 8; i++)
+				uv.s[i] = (int16_t)cur;
+			const vs16 vol = uv.v;
+			for (int k = 0; k < n; k += 8)
+				vmx_add8(bus + k, p.lo[k / 8], p.hi[k / 8], p.over, vol, sh);
+		} else {
+			// every ramp volume lies between cur and tgt: s16
+			int16_t vols[kMaxN] LM_ALIGN16;
+			Ramp ramp(cur, tgt, n);
+			for (int k = 0; k < n; k++)
+				vols[k] = (int16_t)ramp.next();
+			for (int k = 0; k < n; k += 8)
+				vmx_add8(bus + k, p.lo[k / 8], p.hi[k / 8], p.over, vec_ld(0, (const vs16*)(vols + k)), sh);
+		}
+		return;
+	}
+#endif
+	LM_COUNT(scalar);
 	if (cur == tgt) {
 		for (int k = 0; k < n; k++)
 			bus[k] += (int32_t)(((int64_t)src[k] * cur) >> shift);
@@ -863,6 +1220,28 @@ void render_voice(int vi, int n)
 			        v.slot[1].bus, v.slot[2].bus, v.slot[3].bus, v.amEnabled,
 			        voice_class(v) == PORT_DSPMIX_CLASS_MUSIC ? "music" : "sfx");
 	}
+#if defined(LM_PS3)
+	{	// LM_AUDIO_TRACE=1: each voice's start and later large pitch changes go to lm360.log.
+		static int on = -1;
+		static uint16_t logged[64];
+		static int lines = 0;
+		if (on < 0) {
+			const char* e = getenv("LM_AUDIO_TRACE");
+			on = e && e[0] == '1';
+		}
+		if (on && lines < 4000) {
+			const int diff = (int)v.ratio - (int)logged[vi & 63];
+			const bool started = reset || !d.active;
+			if (started || (diff < 0 ? -diff : diff) * 4 > (int)logged[vi & 63]) {
+				lines++;
+				logged[vi & 63] = v.ratio;
+				lm_log("[voice] %2d %s type %u ratio %04X loop %u,%u end %u base %06X count %d sub %u", vi,
+				       started ? "start" : "pitch", v.sourceType, v.ratio, v.looping, v.loopStart, v.endPosition,
+				       v.base, v.sampleCount, g.traceTick);
+			}
+		}
+	}
+#endif
 	bool stopping = v.endRequested != 0;
 	if (!supported(v.sourceType)) {
 		if (!g.warnedSource) {
@@ -887,17 +1266,38 @@ void render_voice(int vi, int n)
 			v.done = 1;
 		return;
 	}
-	int32_t src[kMaxN];
+	int32_t src[kMaxN] LM_ALIGN16;
 	int got;
-	if (is_oscillator(v.sourceType)) {
+	LM_T0(tSource);
+	if (v.sourceType == 9 || v.sourceType == 5) {
+		LM_COUNT(afc);
+	} else if (v.sourceType == kDirectPcm) {
+		LM_COUNT(ring);
+	} else {
+		LM_COUNT(other);
+	}
+	if (v.amEnabled)
+		LM_COUNT(pan);
+	if (g.dry) {
+		got = advance(d, v, n);
+	} else if (is_oscillator(v.sourceType)) {
 		oscillate(d, v, src, n);
 		got = n; // endless: only a stop request finishes it
 	} else {
 		got = resample(d, v, src, n);
 	}
-	apply_filters(vi, v, d, reset, src, n);
-	apply_class_gain(v, src, n);
+	LM_ADD(source, tSource);
+	LM_T0(tFilters);
+	if (!g.dry) {
+		apply_filters(vi, v, d, reset, src, n);
+		apply_class_gain(v, src, n);
+	}
+	LM_ADD(filters, tFilters);
 	g.active++;
+	LM_T0(tSends);
+	Src p;
+	if (!g.dry)
+		prepare_src(p, src, n);
 
 	if (v.amEnabled) {
 		// Auto mixer (mix config 0xFFFF): volume ramp, sine-law pan, fx send.
@@ -910,13 +1310,25 @@ void render_voice(int vi, int n)
 		// Normalising its high byte to 127 doubled the wet send (and made
 		// short footsteps leave an unusually prominent ringing tail).
 		double pan = (v.amPan >> 8) / 127.0, fx = v.amFx / 65536.0;
-		double gl = cos(pan * M_PI / 2), gr = sin(pan * M_PI / 2);
+		// LM360 PS3: the sine-law pan from a table (the pan is one byte) instead of cos/sin per voice and subframe.
+		static double panL[256], panR[256];
+		static bool panMade = false;
+		if (!panMade) {
+			for (int i = 0; i < 256; i++) {
+				const double q = i / 127.0;
+				panL[i] = cos(q * M_PI / 2);
+				panR[i] = sin(q * M_PI / 2);
+			}
+			panMade = true;
+		}
+		(void)pan;
+		double gl = panL[v.amPan >> 8], gr = panR[v.amPan >> 8];
 		int32_t lc = (int32_t)(cur * gl), lt = (int32_t)(tgt * gl);
 		int32_t rc = (int32_t)(cur * gr), rt = (int32_t)(tgt * gr);
-		mix_slot(g.bus[1], src, n, lc, lt, 15);
-		mix_slot(g.bus[2], src, n, rc, rt, 15);
-		mix_slot(g.bus[5], src, n, (int32_t)(lc * fx), (int32_t)(lt * fx), 15);
-		mix_slot(g.bus[6], src, n, (int32_t)(rc * fx), (int32_t)(rt * fx), 15);
+		mix_slot(g.bus[1], p, lc, lt, 15);
+		mix_slot(g.bus[2], p, rc, rt, 15);
+		mix_slot(g.bus[5], p, (int32_t)(lc * fx), (int32_t)(lt * fx), 15);
+		mix_slot(g.bus[6], p, (int32_t)(rc * fx), (int32_t)(rt * fx), 15);
 		v.amVolCurrent = (uint16_t)tgt;
 	} else {
 		bool released = true;
@@ -929,12 +1341,13 @@ void render_voice(int vi, int n)
 				released = released && tgt == 0;
 			}
 			if (b)
-				mix_slot(g.bus[b], src, n, (int16_t)m.current, tgt, g.slotShift);
+				mix_slot(g.bus[b], p, (int16_t)m.current, tgt, g.slotShift);
 			m.current = (uint16_t)tgt;
 		}
 		if (stopping)
 			v.done = released;
 	}
+	LM_ADD(sends, tSends);
 	if (lmRing) {
 		ring_end(d, v);
 		d.written = v.remaining;
@@ -965,9 +1378,57 @@ void render_voice(int vi, int n)
 // Reverb is prepared before voices, then their wet sends are written back to
 // the game's circular buffers. This lets CPU clears (setFXLine/stage changes)
 // take effect instead of keeping an unrelated private copy of the delay.
+#if defined(LM_SPU)
+int16_t* lmspu_fx_get(uint32_t addr, uint32_t len);  // a local copy of the delay line (ps3/spu/spu_mix.cpp)
+void lmspu_fx_put(uint32_t addr, const int16_t* delay, uint32_t pos, uint32_t n, uint32_t len);
+#endif
 int16_t* fx_memory(const FxLine& f, uint32_t len)
 {
+#if defined(LM_SPU)
+	return lmspu_fx_get(f.buffer, len);
+#endif
 	return g.mram ? g.mram(f.buffer, len) : (int16_t*)(uintptr_t)f.buffer;
+}
+
+// One FIR pass of an effect line: window[k] = sat16(sum(window[k + t] * taps[t]) >> 15), in place. The window's
+// values are all s16 (they come from the delay buffer or from an earlier pass).
+void fir8(int32_t* window, int n, const int16_t* taps)
+{
+#if LM_MIX_VMX
+	int32_t reach = 0;
+	for (int t = 0; t < 8; t++)
+		reach += taps[t] < 0 ? -taps[t] : taps[t];
+	if (g.vmx && !(n & 7) && reach <= 65535) { // the 32-bit sum cannot overflow
+		int16_t w[kMaxN + 8] LM_ALIGN16;
+		for (int k = 0; k < n + 8; k++)
+			w[k] = (int16_t)window[k];
+		union { int16_t s[8]; vs16 v; } tap[8];
+		for (int t = 0; t < 8; t++)
+			for (int i = 0; i < 8; i++)
+				tap[t].s[i] = taps[t];
+		const vu32 sh = vec_splat_u32(15);
+		for (int k = 0; k < n; k += 8) {
+			const vs16 a = vec_ld(0, (const vs16*)(w + k)), b = vec_ld(16, (const vs16*)(w + k));
+			vs32 e = vec_mule(a, tap[0].v), o = vec_mulo(a, tap[0].v);
+#define LM_TAP(t) { const vs16 x = vec_sld(a, b, 2 * t); e = vec_add(e, vec_mule(x, tap[t].v)); o = vec_add(o, vec_mulo(x, tap[t].v)); }
+			LM_TAP(1) LM_TAP(2) LM_TAP(3) LM_TAP(4) LM_TAP(5) LM_TAP(6) LM_TAP(7)
+#undef LM_TAP
+			e = vec_sra(e, sh);
+			o = vec_sra(o, sh);
+			// pack saturates: sat16
+			vec_st(vec_packs(vec_mergeh(e, o), vec_mergel(e, o)), 0, (vs16*)(w + k));
+		}
+		for (int k = 0; k < n; k++)
+			window[k] = w[k];
+		return;
+	}
+#endif
+	for (int k = 0; k < n; k++) {
+		int64_t sum = 0;
+		for (int t = 0; t < 8; t++)
+			sum += window[k + t] * taps[t]; // s16 x s16: a 32-bit product
+		window[k] = sat16((int32_t)(sum >> 15));
+	}
 }
 
 void prepare_fx(int n)
@@ -990,7 +1451,7 @@ void prepare_fx(int n)
 		const int16_t* delay = fx_memory(f, len);
 		if (!delay)
 			continue;
-		int32_t window[kMaxN + 8];
+		int32_t window[kMaxN + 8] LM_ALIGN16;
 		memcpy(window, g.fxHist[i], sizeof g.fxHist[i]);
 		for (uint32_t k = 0, j = g.fxPos[i] % len; k < (uint32_t)n; k++, j = j + 1 == len ? 0 : j + 1)  // LM360: (pos + k) % len
 			window[k + 8] = delay[j];
@@ -998,21 +1459,17 @@ void prepare_fx(int n)
 		// The history is chronological. Mode bit 0 filters the return; bit
 		// 1 filters the feedback after the return has been mixed.
 		for (int pass = 0; pass < 2; pass++) {
-			if (f.mode & (1 << pass)) {
-				for (int k = 0; k < n; k++) {
-					int64_t sum = 0;
-					for (int t = 0; t < 8; t++)
-						sum += (int64_t)window[k + t] * f.taps[t];
-					window[k] = sat16((int32_t)(sum >> 15));
-				}
-			}
+			if (f.mode & (1 << pass))
+				fir8(window, n, f.taps);
 			if (pass == 0) {
 				int a = bus_index(f.busA), b = bus_index(f.busB);
-				for (int k = 0; k < n; k++) {
+				if (a || b) {
+					Src p;
+					prepare_src(p, window, n);
 					if (a)
-						g.bus[a][k] += (window[k] * f.gainA) >> 15;
+						mix_slot(g.bus[a], p, f.gainA, f.gainA, 15);
 					if (b)
-						g.bus[b][k] += (window[k] * f.gainB) >> 15;
+						mix_slot(g.bus[b], p, f.gainB, f.gainB, 15);
 				}
 			}
 		}
@@ -1034,6 +1491,9 @@ void finish_fx(int n)
 			continue;
 		for (uint32_t k = 0, j = g.fxPos[i] % len; k < (uint32_t)n; k++, j = j + 1 == len ? 0 : j + 1)  // LM360: (pos + k) % len
 			delay[j] = (int16_t)sat16(g.bus[3 + i][k]);
+#if defined(LM_SPU)
+		lmspu_fx_put(f.buffer, delay, g.fxPos[i] % len, (uint32_t)n, len);
+#endif
 		g.fxPos[i] = (g.fxPos[i] + n) % len;
 	}
 }
@@ -1061,6 +1521,9 @@ extern "C" void port_dspmix_setup(uint32_t nvoices, void* voices, const uint32_t
 		build_default_patterns();
 	}
 	load_adpcm_table(adpcm_filter ? adpcm_filter : kAdpcmDefault);
+	for (int p = 0; p < 64; p++)
+		for (int i = 0; i < 8; i++)
+			g.coefv[p][i] = i < 4 ? g.res[p * 4 + i] : 0;
 	memset(g.dec, 0, sizeof g.dec);
 	memset(g.fxBuffer, 0, sizeof g.fxBuffer);
 	memset(g.fxHist, 0, sizeof g.fxHist);
@@ -1070,12 +1533,17 @@ extern "C" void port_dspmix_setup(uint32_t nvoices, void* voices, const uint32_t
 	g.masterShift = e && *e ? atoi(e) : 12;  // LM360: 4.12 (LM's DsetMixerLevel; README.txt)
 	e             = getenv("SMS_AUDIO_SLOT_SHIFT");
 	g.slotShift   = e && *e ? atoi(e) : 16;  // LM360: LM's mixers add (volume * sample) >> 16 (README.txt)
+#if LM_MIX_VMX
+	e             = getenv("LM_AUDIO_VMX");
+	g.vmx         = !(e && e[0] == '0');
+#endif
 	e             = getenv("SMS_AUDIO_FILTERS");
 	g.filtersOff  = e && strcmp(e, "0") == 0;
 	e             = getenv("SMS_AUDIO_TRACE");
 	g.trace       = e && *e && strcmp(e, "0") != 0;
 }
 
+extern "C" void port_dspmix_set_dry(int dry) { g.dry = dry != 0; }
 extern "C" void port_dspmix_set_aram(port_dspmix_aram_fn fn) { g.aram = fn; }
 extern "C" void port_dspmix_set_mram(port_dspmix_mram_fn fn) { g.mram = fn; }
 
@@ -1096,11 +1564,16 @@ extern "C" void port_dspmix_render(int16_t* outA, int16_t* outB, int n, uint16_t
 {
 	if (n > kMaxN)
 		n = kMaxN;
-	for (int b = 0; b < kBuses; b++)
-		memset(g.bus[b], 0, sizeof(int32_t) * n);
+	if (!g.dry)
+		for (int b = 0; b < kBuses; b++)
+			memset(g.bus[b], 0, sizeof(int32_t) * n);
 	g.active = 0;
+	LM_T0(tTotal);
 	begin_class_gains();
-	prepare_fx(n);
+	LM_T0(tFx0);
+	if (!g.dry)
+		prepare_fx(n);
+	LM_ADD(fx, tFx0);
 	if (g.voices) {
 		for (uint32_t i = 0; i < g.nvoices; i++) {
 			Voice& v = g.voices[i];
@@ -1129,7 +1602,13 @@ extern "C" void port_dspmix_render(int16_t* outA, int16_t* outB, int n, uint16_t
 		fprintf(stderr, "[audio] %u subframes: %d voices mixed, %d enabled, %d stopping, %d at zero volume\n",
 		        g.traceTick, g.active, en, stop, silent);
 	}
+	if (g.dry) {
+		return;
+	}
+	LM_T0(tFx1);
 	finish_fx(n);
+	LM_ADD(fx, tFx1);
+	LM_T0(tOut);
 	// LM360: LM's microcode also outputs the centre bus (0x09A0, x0.707 into L and R), the chorus bus (0x0B00, x0.5
 	// into L and R; its modulated delay is not modelled), the rear-right bus (0x0FA0, subtracted from R) and the
 	// surround bus (0x0F40, the previous subframe's: +L, -R) - LM PC port docs/AUDIO.md, "Buses". LM's effect lines
@@ -1150,6 +1629,11 @@ extern "C" void port_dspmix_render(int16_t* outA, int16_t* outB, int n, uint16_t
 		outA[k] = (int16_t)sat16((int32_t)(((int64_t)g.bus[1][k] * master) >> g.masterShift));
 		outB[k] = (int16_t)sat16((int32_t)(((int64_t)g.bus[2][k] * master) >> g.masterShift));
 	}
+	LM_ADD(out, tOut);
+	LM_ADD(total, tTotal);
+#if defined(LM_PS3)
+	report_stats();
+#endif
 }
 
 extern "C" int port_dspmix_active_voices(void) { return g.active; }
