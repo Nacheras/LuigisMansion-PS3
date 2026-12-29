@@ -13,6 +13,7 @@
 #include <cell/pad.h>
 #include <cell/sysmodule.h>
 #include <sys/process.h>
+extern volatile int g_lmDumpRequest;  // gxrsx/rsx_gx_vertices.cpp
 #define GetTickCount lm_ms
 static void pad_init_once_ps3() {
     static bool s_done = false;
@@ -48,6 +49,17 @@ static void stick2(s16 vx, s16 vy, int dead, s8* ox, s8* oy) {
     if (iy > 127) iy = 127; if (iy < -127) iy = -127;
     *ox = (s8)ix; *oy = (s8)iy;
 }
+
+#if defined(LM_PS3)
+// A PS3 axis byte (0..255, 128 = centre) minus 128, as s16. 128 * 257 does not fit in 16 bits: full left used to
+// wrap round to full right, and full up to full down.
+static s16 ps3_axis(int v) {
+    v *= 257;
+    if (v > 32767) v = 32767;
+    if (v < -32767) v = -32767;
+    return (s16)v;
+}
+#endif
 
 // Scripted buttons for tests (JSRF technique): game:\pad_script.txt, e.g. "20 START;25 A;30 A@2;40 LY+" =
 // seconds since boot, button (A B X Y Z L R START UP DOWN LEFT RIGHT, LX+/LX-/LY+/LY- for the stick), optional
@@ -126,11 +138,25 @@ HLE_FUNC(PADRead) {
         }
         if (!s_connected[port] || port == 0) lm_log_once(0x61000000u + port, "[pad] port %d connected", port);
         s_connected[port] = true;
-        const uint8_t* btn = (const uint8_t*)pd.button;
-        const uint8_t d1 = btn[CELL_PAD_BTN_OFFSET_DIGITAL1];
-        const uint8_t d2 = btn[CELL_PAD_BTN_OFFSET_DIGITAL2];
+        // CellPadData::button is an array of u16 and the CELL_PAD_BTN_OFFSET_* are indices into it (the low byte holds the
+        // value). Indexing it as bytes read the wrong bytes: constant "pressed" buttons and sticks pinned at the ends.
+        // len == 0 means nothing changed since the last call and the buffer was not filled: use the last data read.
+        // (A stick held at the end of its travel does not jitter, so it stops sending.)
+        static CellPadData s_last[4];
+        if (pd.len > 0) s_last[port] = pd;
+        if (s_last[port].len == 0) { wr16(p + 0, 0x0080); continue; }  // nothing received yet: neutral
+        const uint16_t* btn = (const uint16_t*)s_last[port].button;
+        const uint8_t d1 = (uint8_t)(btn[CELL_PAD_BTN_OFFSET_DIGITAL1] & 0xFF);
+        const uint8_t d2 = (uint8_t)(btn[CELL_PAD_BTN_OFFSET_DIGITAL2] & 0xFF);
         const u32 rawButtons = ((u32)d2 << 8) | d1;
         if (rawButtons) lm_log_once(0x62000000u + (rawButtons & 0xFFFF), "[pad] port %d buttons %04X", port, rawButtons);
+        // R3 (no GameCube use): record how the next frame is drawn (gxrsx), for graphics bugs.
+        static bool s_r3 = false;
+        const bool r3 = port == 0 && (d1 & CELL_PAD_CTRL_R3) != 0;
+        if (port == 0) {
+            if (r3 && !s_r3) g_lmDumpRequest = 1;
+            s_r3 = r3;
+        }
         // Select + Start held for 2 s: exit to the XMB (the Xbox port's Back+Start).
         static DWORD s_exitSince = 0;
         if ((d1 & CELL_PAD_CTRL_SELECT) && (d1 & CELL_PAD_CTRL_START)) {
@@ -149,17 +175,17 @@ HLE_FUNC(PADRead) {
         if (d2 & CELL_PAD_CTRL_TRIANGLE) b |= PAD_Y;
         if (d1 & CELL_PAD_CTRL_START) b |= PAD_START;
         if ((d1 & CELL_PAD_CTRL_SELECT) && !(d1 & CELL_PAD_CTRL_START)) b |= PAD_START;  // Select too (Back on Xbox)
-        const uint8_t trigL = btn[CELL_PAD_BTN_OFFSET_PRESS_L2];
-        const uint8_t trigR = btn[CELL_PAD_BTN_OFFSET_PRESS_R2];
+        const uint8_t trigL = (uint8_t)(btn[CELL_PAD_BTN_OFFSET_PRESS_L2] & 0xFF);
+        const uint8_t trigR = (uint8_t)(btn[CELL_PAD_BTN_OFFSET_PRESS_R2] & 0xFF);
         if (trigL > 200) b |= PAD_L;
         if (trigR > 200) b |= PAD_R;
         wr16(p + 0, b | 0x0080);
         s8 lx, ly, rx, ry;
         // PS3 sticks read as u8 centred on 128, Y increasing downward (opposite of the GameCube stick): expand to s16.
-        const s16 lvx = (s16)(((int)btn[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] - 128) * 257);
-        const s16 lvy = (s16)(-((int)btn[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] - 128) * 257);
-        const s16 rvx = (s16)(((int)btn[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] - 128) * 257);
-        const s16 rvy = (s16)(-((int)btn[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] - 128) * 257);
+        const s16 lvx = ps3_axis(((int)(btn[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] & 0xFF) - 128));
+        const s16 lvy = ps3_axis(-((int)(btn[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] & 0xFF) - 128));
+        const s16 rvx = ps3_axis(((int)(btn[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] & 0xFF) - 128));
+        const s16 rvy = ps3_axis(-((int)(btn[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] & 0xFF) - 128));
         stick2(lvx, lvy, 3500, &lx, &ly);
         stick2(rvx, rvy, 3800, &rx, &ry);
         wr8(p + 2, (u8)lx);
@@ -176,8 +202,8 @@ HLE_FUNC(PADRead) {
         }
         wr8(p + 6, trigL);
         wr8(p + 7, trigR);
-        wr8(p + 8, (b & PAD_A) ? (btn[CELL_PAD_BTN_OFFSET_PRESS_CROSS] ? btn[CELL_PAD_BTN_OFFSET_PRESS_CROSS] : 0xFF) : 0);
-        wr8(p + 9, (b & PAD_B) ? (btn[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] ? btn[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] : 0xFF) : 0);
+        wr8(p + 8, (b & PAD_A) ? ((btn[CELL_PAD_BTN_OFFSET_PRESS_CROSS] & 0xFF) ? (btn[CELL_PAD_BTN_OFFSET_PRESS_CROSS] & 0xFF) : 0xFF) : 0);
+        wr8(p + 9, (b & PAD_B) ? ((btn[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] & 0xFF) ? (btn[CELL_PAD_BTN_OFFSET_PRESS_CIRCLE] & 0xFF) : 0xFF) : 0);
         wr8(p + 10, 0);
 #else
         XINPUT_STATE st;

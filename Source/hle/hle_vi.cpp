@@ -2,6 +2,10 @@
 // the pre/post retrace callbacks, VIWaitForRetrace and the frame-buffer handoff to the presenter.
 #include "hle_thread.h"
 #include "../runtime/log.h"
+#if defined(LM_PS3)
+#include <sys/process.h>
+#include <sysutil/sysutil_common.h>
+#endif
 
 void guest_call_args(Ctx& c, u32 fn, u32 a0, u32 a1);
 void present_frame(u32 xfb);  // Source/gx (stub until the renderer lands)
@@ -34,7 +38,35 @@ static u64 period_for(u32 fmt) {
     return (u64)kTimerClock * 1001 / 60000;              // 59.94 Hz: NTSC, MPAL, EURGB60, and PAL60
 }
 
+#if defined(LM_PS3)
+// The system's requests (PS button > quit game, power off) arrive only when the game asks for them. The port never
+// did, so the console had to kill it: that is the likely cause of the three beeps on leaving.
+void lm_gx_draw_done();  // lm_gx_glue.cpp: the render thread has nothing left to do
+static bool s_quit = false;
+static void sysutil_event(uint64_t status, uint64_t, void*) {
+    if (status == CELL_SYSUTIL_REQUEST_EXITGAME) s_quit = true;
+}
+static void system_events() {
+    static bool s_registered = false;
+    if (!s_registered) {
+        s_registered = true;
+        const int r = cellSysutilRegisterCallback(0, sysutil_event, 0);
+        lm_log("[ps3] system events callback: %08X", (unsigned)r);
+    }
+    cellSysutilCheckCallback();
+    if (s_quit) {
+        lm_log("[ps3] the system asked the game to quit: leaving");
+        lm_gx_draw_done();
+        lm_log_flush();
+        sys_process_exit(0);
+    }
+}
+#endif
+
 static void retrace(Ctx& c, u32, u32) {
+#if defined(LM_PS3)
+    system_events();
+#endif
     s_retrace++;
     if (s_preCb) guest_call_args(c, s_preCb, s_retrace, 0);
     if (s_nextFb != s_curFb) { s_curFb = s_nextFb; }
@@ -84,6 +116,18 @@ HLE_FUNC(VIGetCurrentLine) { c.r[3] = 0; }
 HLE_FUNC(VISetVSyncTimingTest) { (void)c; }
 
 u32 vi_retrace_count() { return s_retrace; }
+
+// Frame end (called by the GXCopyDisp hook): the console's main thread blocks until the next retrace, so lower
+// priority threads (the LM file loader, prio 17, JAudio's loaders...) run. Here the frame wait is on the host and
+// the main thread would never block, starving them (log: thread 80390500 READY forever in Jac_LoadFile, the game
+// stuck on the Nintendo logo). When some thread is ready, sleep until the next retrace.
+void vi_frame_yield(Ctx& c) {
+    static u32 s_logs = 0;
+    if (!sched_others_ready()) return;
+    if (s_logs++ < 3) lm_log("[vi] frame end: other guest threads are ready, waiting for the next retrace so they run");
+    const u32 start = s_retrace;
+    while (s_retrace == start) sched_sleep_on(c, kViQueue);
+}
 
 // LM360 (0.3.14, KNOWN_ISSUES LM-45): the European double-buffered frame end (PAL 80007844, called by
 // LMChangeFrameBuffer) copies the frame only when the VI has taken the previous one: r13+224 (804C5700, set by the

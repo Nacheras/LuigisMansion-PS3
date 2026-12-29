@@ -20,8 +20,7 @@
 #include "../ps3/lm_ps3_platform.h"
 #include <dirent.h>
 #include <sys/stat.h>
-#include <cell/rtc/error.h>
-#include <cell/rtc/rtcsvc.h>
+#include <sys/sys_time.h>
 #define DeleteFileA(p) remove(p)
 #endif
 
@@ -44,7 +43,7 @@ struct File {
     bool used;
     u8 dentry[0x40];
     u8* data;  // blocks * kSector bytes
-    char path[64];
+    char path[256];  // 64 cut "/dev_hdd0/.../01-GLMP-<name>.gci" short: no .gci, so not found again
 };
 File s_files[kMaxFiles];
 bool s_mounted = false, s_loaded = false;
@@ -70,10 +69,13 @@ u32 blocksOf(const File& f) { return be16(f.dentry + 0x38); }
 // Seconds since 2000-01-01 (the card's time base).
 u32 card_time() {
 #if defined(LM_PS3)
-    CellRtcTick tick;
-    if (cellRtcGetCurrentTick(&tick) != 0) return 0;
-    const uint64_t sec2000 = 946684800ull;  // 2000-01-01 since the 1970 epoch (CellRtcTick is.utc µs)
-    const uint64_t t = tick.tick / 1000000ull;
+    // A system call, not cellRtc: that library's module (CELL_SYSMODULE_RTC) was never loaded, and only saving
+    // uses this clock.
+    sys_time_sec_t sec = 0;
+    sys_time_nsec_t nsec = 0;
+    if (sys_time_get_current_time(&sec, &nsec) != 0) return 0;
+    const uint64_t sec2000 = 946684800ull;  // 2000-01-01 since the 1970 epoch (UTC)
+    const uint64_t t = (uint64_t)sec;
     return t > sec2000 ? (u32)(t - sec2000) : 0;
 #else
     SYSTEMTIME st;
@@ -105,12 +107,22 @@ void file_path(const u8* dentry, char* out, int size) {
     out[size - 1] = 0;
 }
 
+// Card operations are rare: each is logged and written to disk at once, so a freeze while saving leaves its last step.
+void card_step(const char* what, s32 a, s32 b) {
+    static u32 s_n = 0;
+    if (++s_n > 600) return;
+    lm_log("[card] %s (%d, %d)", what, a, b);
+    lm_log_flush();
+}
+
 bool save_file(File& f) {
     if (!f.path[0]) file_path(f.dentry, f.path, sizeof(f.path));
+    card_step("writing the file, blocks", (s32)blocksOf(f), 0);
     FILE* h = fopen(f.path, "wb");
     if (!h) { lm_log("[card] cannot write %s", f.path); return false; }
     const bool ok = fwrite(f.dentry, 1, 0x40, h) == 0x40 && fwrite(f.data, 1, blocksOf(f) * kSector, h) == blocksOf(f) * kSector;
     fclose(h);
+    card_step("file written, ok", ok ? 1 : 0, 0);
     if (!ok) lm_log("[card] short write %s", f.path);
     return ok;
 }
@@ -244,7 +256,9 @@ Pending s_pending[32];
 u32 s_pendingNext = 0;
 void complete_irq(Ctx& c, u32 slot, u32) {
     const Pending p = s_pending[slot & 31];
+    card_step("callback, result", p.result, (s32)p.chan);
     guest_call_args(c, p.cb, p.chan, (u32)p.result);
+    card_step("callback returned", p.result, (s32)p.chan);
 }
 void complete(u32 cb, u32 chan, s32 result) {
     if (!cb) return;
@@ -435,34 +449,34 @@ HLE_FUNC(CARDProbeEx) {  // (chan, s32* memSize, s32* sectorSize)
     if (c.r[5]) wr32(c.r[5], kSector);
     c.r[3] = CARD_READY;
 }
-HLE_FUNC(CARDMount) { c.r[3] = (u32)do_mount(c.r[3]); }
-HLE_FUNC(CARDMountAsync) {  // (chan, workArea, detachCallback, attachCallback)
+HLE_FUNC(CARDMount) { card_step("CARDMount", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)do_mount(c.r[3]); }
+HLE_FUNC(CARDMountAsync) { card_step("CARDMountAsync", (s32)c.r[3], (s32)c.r[4]);  // (chan, workArea, detachCallback, attachCallback)
     const u32 chan = c.r[3], cb = c.r[6];
     const s32 r = do_mount(chan);
     complete(cb, chan, r);
     c.r[3] = (u32)r;
 }
 HLE_FUNC(__CARDMountCallback) { (void)c; }
-HLE_FUNC(CARDUnmount) {
+HLE_FUNC(CARDUnmount) { card_step("CARDUnmount", (s32)c.r[3], (s32)c.r[4]);
     const u32 chan = c.r[3];
     const s32 r = chan_ok(chan);
     if (chan == 0) s_mounted = false;
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDCheck) { c.r[3] = (u32)chan_ok(c.r[3]); }
-HLE_FUNC(CARDCheckExAsync) {  // (chan, s32* xferBytes, callback)
+HLE_FUNC(CARDCheck) { card_step("CARDCheck", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)chan_ok(c.r[3]); }
+HLE_FUNC(CARDCheckExAsync) { card_step("CARDCheckExAsync", (s32)c.r[3], (s32)c.r[4]);  // (chan, s32* xferBytes, callback)
     const s32 r = chan_ok(c.r[3]);
     if (c.r[4]) wr32(c.r[4], 0);
     complete(c.r[5], c.r[3], r);
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDFormat) { c.r[3] = (u32)do_format(c.r[3]); }
-HLE_FUNC(CARDFormatAsync) {
+HLE_FUNC(CARDFormat) { card_step("CARDFormat", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)do_format(c.r[3]); }
+HLE_FUNC(CARDFormatAsync) { card_step("CARDFormatAsync", (s32)c.r[3], (s32)c.r[4]);
     const s32 r = do_format(c.r[3]);
     complete(c.r[4], c.r[3], r);
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDFreeBlocks) {  // (chan, s32* bytesNotUsed, s32* filesNotUsed)
+HLE_FUNC(CARDFreeBlocks) { card_step("CARDFreeBlocks", (s32)c.r[3], (s32)c.r[4]);  // (chan, s32* bytesNotUsed, s32* filesNotUsed)
     const s32 r = chan_ok(c.r[3]);
     if (r == CARD_READY) {
         int files = 0;
@@ -472,13 +486,13 @@ HLE_FUNC(CARDFreeBlocks) {  // (chan, s32* bytesNotUsed, s32* filesNotUsed)
     }
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDCreate) { c.r[3] = (u32)do_create(c.r[3], c.r[4], c.r[5], c.r[6]); }
-HLE_FUNC(CARDCreateAsync) {
+HLE_FUNC(CARDCreate) { card_step("CARDCreate", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)do_create(c.r[3], c.r[4], c.r[5], c.r[6]); }
+HLE_FUNC(CARDCreateAsync) { card_step("CARDCreateAsync", (s32)c.r[3], (s32)c.r[4]);
     const s32 r = do_create(c.r[3], c.r[4], c.r[5], c.r[6]);
     complete(c.r[7], c.r[3], r);
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDOpen) {  // (chan, name, fileInfo)
+HLE_FUNC(CARDOpen) { card_step("CARDOpen", (s32)c.r[3], (s32)c.r[4]);  // (chan, name, fileInfo)
     const u32 chan = c.r[3], fi = c.r[5];
     s32 r = chan_ok(chan);
     if (r == CARD_READY) {
@@ -496,26 +510,26 @@ HLE_FUNC(CARDOpen) {  // (chan, name, fileInfo)
     }
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDClose) {
+HLE_FUNC(CARDClose) { card_step("CARDClose", (s32)c.r[3], (s32)c.r[4]);
     const s32 r = chan_ok(rd32(c.r[3]));
     wr32(c.r[3], (u32)-1);
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDRead) { c.r[3] = (u32)do_read(c.r[3], c.r[4], c.r[5], c.r[6]); }
-HLE_FUNC(CARDReadAsync) {
+HLE_FUNC(CARDRead) { card_step("CARDRead", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)do_read(c.r[3], c.r[4], c.r[5], c.r[6]); }
+HLE_FUNC(CARDReadAsync) { card_step("CARDReadAsync", (s32)c.r[3], (s32)c.r[4]);
     const u32 chan = rd32(c.r[3]);
     const s32 r = do_read(c.r[3], c.r[4], c.r[5], c.r[6]);
     complete(c.r[7], chan, r);
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDWrite) { c.r[3] = (u32)do_write(c.r[3], c.r[4], c.r[5], c.r[6]); }
-HLE_FUNC(CARDWriteAsync) {
+HLE_FUNC(CARDWrite) { card_step("CARDWrite", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)do_write(c.r[3], c.r[4], c.r[5], c.r[6]); }
+HLE_FUNC(CARDWriteAsync) { card_step("CARDWriteAsync", (s32)c.r[3], (s32)c.r[4]);
     const u32 chan = rd32(c.r[3]);
     const s32 r = do_write(c.r[3], c.r[4], c.r[5], c.r[6]);
     complete(c.r[7], chan, r);
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDGetStatus) {  // (chan, fileNo, CARDStat*)
+HLE_FUNC(CARDGetStatus) { card_step("CARDGetStatus", (s32)c.r[3], (s32)c.r[4]);  // (chan, fileNo, CARDStat*)
     const u32 chan = c.r[3], fileNo = c.r[4];
     s32 r = chan_ok(chan);
     if (r == CARD_READY) {
@@ -524,8 +538,8 @@ HLE_FUNC(CARDGetStatus) {  // (chan, fileNo, CARDStat*)
     }
     c.r[3] = (u32)r;
 }
-HLE_FUNC(CARDSetStatus) { c.r[3] = (u32)do_set_status(c.r[3], c.r[4], c.r[5]); }
-HLE_FUNC(CARDSetStatusAsync) {
+HLE_FUNC(CARDSetStatus) { card_step("CARDSetStatus", (s32)c.r[3], (s32)c.r[4]); c.r[3] = (u32)do_set_status(c.r[3], c.r[4], c.r[5]); }
+HLE_FUNC(CARDSetStatusAsync) { card_step("CARDSetStatusAsync", (s32)c.r[3], (s32)c.r[4]);
     const s32 r = do_set_status(c.r[3], c.r[4], c.r[5]);
     complete(c.r[6], c.r[3], r);
     c.r[3] = (u32)r;

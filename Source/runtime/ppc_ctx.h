@@ -245,6 +245,12 @@ extern u32 g_tracePos;
 void lm_enter(u32 a);  // log.cpp (a call: the inline store crashed cl with C1001)
 #define LM_ENTER(a) lm_enter(a)
 #define LM_BACK(a) ((void)0)
+#elif defined(LM_PS3) && !defined(LM_PROFILE)
+// PS3 release build: the profiler's markers are left out. They were a store to memory in every translated function and
+// after every call in it. Build with -DLM_PROFILE (PS3/Makefile) to get the [prof] report back.
+extern volatile u32 g_lmCurFn;
+#define LM_ENTER(a) ((void)0)
+#define LM_BACK(a) ((void)0)
 #else
 // Sampling profiler (runtime/prof.cpp, KB lesson MC3-27): every translated function records its entry; a thread on
 // another hardware thread samples it once a millisecond and logs the most frequent functions every 10 s ([prof]).

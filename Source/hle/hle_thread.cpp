@@ -20,11 +20,14 @@
 #if defined(LM_PS3)
 #include "../ps3/lm_ps3_platform.h"
 #include <sys/ppu_thread.h>
+#include <sys/process.h>
+#include <stdlib.h>
 #define GetTickCount lm_ms
 #define Sleep(ms) lm_sleep_ms(ms)
 #endif
 
 void guest_call_args(Ctx& c, u32 fn, u32 a0, u32 a1);
+extern "C" char* getenv(const char* name);  // lm_env.txt KEY=VALUE lines
 
 enum { TS_READY = 1, TS_RUNNING = 2, TS_WAITING = 4, TS_MORIBUND = 8 };
 
@@ -79,6 +82,68 @@ extern u32 g_traceRing[256];
 extern u32 g_tracePos;
 extern u8 g_traceThread[256];
 extern u8 g_curThreadIdx;
+void dvd_diag();  // hle_dvd.cpp
+static Ctx* thread_ctx(GuestThread* t);
+// Periodic state dump (bring-up): which guest threads exist, what they wait on, and the DVD queue.
+// Raw guest memory as hex words, 8 a line (bring-up: the game's own code and data, to read a loop offline).
+static void dump_mem(const char* what, u32 a, u32 len) {
+    lm_log("[mem] %s %08X len %X", what, a, len);
+    for (u32 o = 0; o < len; o += 32) {
+        lm_log("[mem] %08X: %08X %08X %08X %08X %08X %08X %08X %08X", a + o, rd32(a + o), rd32(a + o + 4), rd32(a + o + 8),
+               rd32(a + o + 12), rd32(a + o + 16), rd32(a + o + 20), rd32(a + o + 24), rd32(a + o + 28));
+    }
+    lm_log_flush();
+}
+
+// Registers and the memory they point at, for the running guest thread (bring-up: a thread that never blocks).
+static void dump_running_ctx() {
+    if (!s_cur || s_cur == s_threads[0]) return;
+    for (int sample = 0; sample < 3; sample++) {
+        const Ctx* cp = thread_ctx(s_cur);
+        lm_log("[diag] ctx sample %d: lr %08X ctr %08X cr %08X fn %08X %s", sample, cp->lr, cp->ctr, cp->getCr(), g_lmCurFn, sym_name(g_lmCurFn));
+        for (int i = 0; i < 32; i += 4)
+            lm_log("[diag]   r%-2d %08X r%-2d %08X r%-2d %08X r%-2d %08X", i, cp->r[i], i + 1, cp->r[i + 1], i + 2, cp->r[i + 2], i + 3, cp->r[i + 3]);
+        for (int i = 1; i < 32; i++) {
+            const u32 v = cp->r[i];
+            if (v < 0x80000000u || v >= 0x81800000u - 64) continue;
+            if (i == 1) continue;  // the stack
+            lm_log("[diag]   *r%-2d (%08X): %08X %08X %08X %08X %08X %08X %08X %08X", i, v, rd32(v), rd32(v + 4), rd32(v + 8), rd32(v + 12), rd32(v + 16), rd32(v + 20), rd32(v + 24), rd32(v + 28));
+        }
+        lm_log_flush();
+        Sleep(3);
+    }
+}
+
+static bool s_dumpLate = false;
+static void thread_dump() {
+    lm_log("[diag] retraces %u, cur thread idx %u, irq queue %d, threads %d", vi_retrace_count(), g_curThreadIdx, s_irqCount, s_threadCount);
+    for (int i = 0; i < s_threadCount; i++) {
+        GuestThread* t = s_threads[i];
+        if (!t) continue;
+        lm_log("[diag]  t%d %08X entry %08X %s prio %d state %d susp %d waitQ %08X pc/lr %08X %s", i, t->guest, t->entry,
+               sym_name(t->entry), (int)t->prio, t->state, (int)t->suspend, t->waitQueue, thread_ctx(t)->lr, sym_name(thread_ctx(t)->lr));
+    }
+    for (int i = 16; i >= 1; i--) {
+        const u32 k = (g_tracePos - i) & 255;
+        lm_log("[diag]  trace -%2d t%u %08X %s", i, g_traceThread[k], g_traceRing[k], sym_name(g_traceRing[k]));
+    }
+    dvd_diag();
+    {
+        static int s_memDumps = 0;
+        if (s_memDumps++ == 0) {  // once: Jam_SeqmainNote, Jaq_RootCallback and the sequencer's data
+            dump_mem("sdata2 constants", 0x804CAB80, 0x80);   // after the run: compare with the [boot] const lines
+            dump_mem("sdata G", 0x804C4FA0, 0x40);
+            dump_mem("seqp tail 80447900", 0x80447900, 0x60);
+        }
+    }
+    if (s_dumpLate) {  // LM_DIAG_LATE: the code around the call that hangs (fn_8005D8CC, return address 80060380)
+        dump_mem("code 80060300", 0x80060300, 0x200);
+        dump_mem("code 8005D8CC (entry)", 0x8005D8CC, 0x60);
+    }
+    dump_running_ctx();
+    lm_log_flush();
+}
+
 static void stall_report() {
     lm_log("[stall] retrace stopped at %u; current thread index %u, irq queue %d, inIrq %d", vi_retrace_count(),
            g_curThreadIdx, s_irqCount, s_inIrq ? 1 : 0);
@@ -112,6 +177,27 @@ static DWORD WINAPI timer_thread(LPVOID) {
             if (ms >= 30 && ms > s_lateMs) { s_lateFn = g_lmCurFn; s_lateLr = prof_cur_lr(); s_lateMs = ms; }
         }
         Sleep(1);
+        {
+            static DWORD s_diagLast = 0, s_diagT0 = 0; static int s_diagN = 0; static bool s_lateDone = false;
+            const DWORD nowMs = GetTickCount();
+            if (!s_diagLast) s_diagLast = s_diagT0 = nowMs;
+            // LM_DIAG_LATE=N (lm_env.txt): one dump N seconds after boot, for a hang that comes late (the cinematic);
+            // with LM_DIAG_EXIT=1 the game then leaves to the XMB. Without it, the old dumps at 6/12/18 s.
+            const char* lt = getenv("LM_DIAG_LATE");
+            const int lateSecs = lt ? atoi(lt) : 0;
+            const char* e = getenv("LM_DIAG_EXIT");
+            if (lateSecs > 0) {
+                if (!s_lateDone && nowMs - s_diagT0 > (DWORD)lateSecs * 1000) {
+                    s_lateDone = true; s_dumpLate = true; thread_dump(); s_dumpLate = false;
+                    if (e && e[0] == '1') { lm_log("[diag] LM_DIAG_EXIT: leaving"); lm_log_flush(); sys_process_exit(0); exit(0); }
+                }
+            } else if (s_diagN < 4 && nowMs - s_diagLast > 6000) {
+                s_diagLast = nowMs; s_diagN++; thread_dump();
+                // LM_DIAG_EXIT=1 (lm_env.txt): leave to the XMB after the third dump, for runs where the game hangs
+                // the console (the PS button is not served while the main thread starves).
+                if (s_diagN >= 3 && e && e[0] == '1') { lm_log("[diag] LM_DIAG_EXIT: leaving"); lm_log_flush(); sys_process_exit(0); exit(0); }
+            }
+        }
         const u32 r = vi_retrace_count();
         if (r != lastRetrace) { lastRetrace = r; since = GetTickCount(); reported = false; continue; }
         if (!reported && r > 0 && GetTickCount() - since > 3000) {
@@ -267,6 +353,17 @@ static void reschedule(Ctx& c) {
         c.msr = msr;
         lm_log_kick();
     }
+}
+
+// True when another guest thread is runnable (READY) but not running: at a priority lower than the current thread's
+// it starves while the current thread never blocks (the frame wait happens on the host, inside GXCopyDisp).
+bool sched_others_ready() {
+    if (s_schedDisabled || !s_cur) return false;
+    for (int i = 0; i < s_threadCount; i++) {
+        GuestThread* t = s_threads[i];
+        if (t != s_cur && t->suspend <= 0 && t->state == TS_READY) return true;
+    }
+    return false;
 }
 
 void sched_yield_if_needed(Ctx& c) {

@@ -12,6 +12,7 @@ u32 sched_current_thread();            // guest OSThread address
 void sched_sleep_on(Ctx& c, u32 queue);  // OSSleepThread semantics (queue = OSThreadQueue address)
 void sched_wakeup(Ctx& c, u32 queue);    // OSWakeupThread semantics (may switch)
 void sched_yield_if_needed(Ctx& c);
+bool sched_others_ready();            // another guest thread is READY (starved by a higher-priority running one)
 void sched_idle_wait(u64 untilTicks);
 
 // The guest stack for interrupt work when no guest thread can run.

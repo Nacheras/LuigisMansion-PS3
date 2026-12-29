@@ -401,7 +401,14 @@ static void drive_poll(Ctx& c, u32 a, u32 b) {
     else sync_done(c, b, 0);
 }
 
+static u32 s_dbgStarts = 0, s_dbgSyncs = 0;
+void dvd_diag() {
+    lm_log("[diag] dvd: async starts %u, sync reads %u, queue head %u tail %u", s_dbgStarts, s_dbgSyncs, s_reqHead, s_reqTail);
+    for (int i = 0; i < 64; i++)
+        if (s_req[i].state) lm_log("[diag] dvd slot %d state %u entry %d len %X dst %08X got %X", i, s_req[i].state, s_req[i].entry, s_req[i].len, s_req[i].dst, s_req[i].got);
+}
 static void start_read(Ctx& c, u32 block, u32 addr, u32 len, u32 discOff, u32 cb) {
+    s_dbgStarts++;
     wr32(block + 0x08, 1);  // DVD_COMMAND_READ
     wr32(block + 0x0C, 1);  // busy
     wr32(block + 0x10, discOff);
@@ -422,6 +429,7 @@ static void start_read(Ctx& c, u32 block, u32 addr, u32 len, u32 discOff, u32 cb
 static u32 s_syncNext = 0;
 static void sync_done(Ctx& c, u32 slot, u32) { s_syncDone[slot] = 1; sched_wakeup(c, 0xF0000100u + slot); }
 static void wait_drive(Ctx& c, u32 len) {
+    s_dbgSyncs++;
     const u32 slot = s_syncNext++ & 63;
     s_syncDone[slot] = 0;
     irq_post(sync_done, slot, 0, drive_due(len));

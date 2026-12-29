@@ -25,6 +25,10 @@ namespace rsx {
 
 enum { EFB_W = 640, EFB_H = 528 };
 
+// Widescreen (Hor+): displayed width over 4:3 (1 = off), and whether the game is drawing its shadow map (not widened).
+extern float g_widescreen;
+extern bool g_shadowPass;
+
 // ------------------------------------------------------------------ device / surfaces
 extern uint32_t s_localBase;       // CPU-visible base of RSX local memory (config.localAddress)
 extern uint32_t s_localOffset;     // bump-allocator cursor (GCM offset)
@@ -34,6 +38,8 @@ extern uint32_t s_localTexBase;    // offset where texture allocations start (af
 uint32_t allocLocal(uint32_t size, uint32_t align, void** cpuPtr);
 // Reset the texture bump cursor (after a cellGcmFinish drain). Fixed surfaces live below the base.
 void localResetTextures();
+// Bytes of RSX local memory still free for textures (the bump cursor to the end).
+uint32_t localTexFreeBytes();
 
 extern uint32_t g_efbColorOffset, g_efbDepthOffset, g_efbColorPitch, g_efbDepthPitch;
 extern uint32_t g_dispW, g_dispH;
@@ -43,7 +49,14 @@ extern int g_dispIndex;  // display buffer currently being rendered to (flipped 
 // The EFB as the current render target (after a flip or a copy pass changed the surface).
 void setEfbSurface();
 // Set `surface` (colour only, pitch format) as the target with the given size, for blits.
-void setBlitSurface(uint32_t colorOffset, uint32_t pitch, uint32_t w, uint32_t h, bool withDepth);
+// inMain: the colour surface lives in the mapped main-memory pool (peek / copy readback buffers), not in local memory.
+void setBlitSurface(uint32_t colorOffset, uint32_t pitch, uint32_t w, uint32_t h, bool withDepth, bool inMain = false);
+// Drop the PPU cache lines of a range the RSX has just written (readback buffers).
+void cacheInvalidate(const void* p, size_t n);
+// LM_RSX_DBGDRAW=1 (bring-up): the game's own vertices/viewport/scissor are drawn with a solid magenta fragment program
+// instead of the uber-shader, to tell geometry problems from shader/constant problems.
+bool dbgDrawMode();
+void dbgSolidFragment();
 // Blit the EFB rectangle (x,y,w,h in EFB pixels, top-left origin) into the current target surface
 // of size (tw,th) at clip rect (cx0,cy0,cx1,cy1 in NDC-ish clip coords of the target viewport
 // already set by the caller): uses blit_vs/blit_fp. depthSrc: sample the EFB depth instead.
@@ -52,6 +65,13 @@ void blitEfbRect(int x, int y, int w, int h, bool depthSrc, bool nearest);
 void presentEfb(int x, int y, int w, int h);
 // Wait for the GPU to be completely done (readbacks, reuses).
 void gpuFinish();
+// RSX-visible main memory: cellGcmAddressToOffset only accepts memory inside the IO area, so everything the GPU
+// reads from main memory (vertex rings, readback surfaces, texture staging) comes from one block mapped with
+// cellGcmMapMainMemory at device init. Bump allocator, never freed. Returns 0 when the pool is exhausted.
+uint8_t* mainAlloc(size_t size, size_t align, uint32_t* gcmOffset);
+// Debug counters (LM_RSX_STATS=1 logs them): batches flushed, draws issued, batches dropped.
+extern uint32_t g_dbgFlush, g_dbgDrawn, g_dbgDropped;
+extern uint32_t g_dbgDropScissor, g_dbgDropCull, g_dbgLastTL, g_dbgLastBR, g_dbgLastGen;
 
 // ------------------------------------------------------------------ shaders
 struct FpProg {
@@ -83,6 +103,7 @@ inline int fpConstCount(int stages, bool withInd) {
 }
 
 extern CGprogram g_vsProg;          // lm_vs (pass-through)
+extern bool g_xfVpDirty;            // set it after cellGcmSetVertexProgram (rsx_gx_vertices.cpp)
 extern void* g_vsUcode;
 extern CGprogram g_blitVs, g_blitFp, g_clearFp, g_depthFp;
 extern void* g_blitVsUcode;
@@ -103,6 +124,8 @@ uint32_t efbGeneration();
 void bumpEfbGen();
 void clearRect(int x, int y, int w, int h);
 void setViewportFull(uint32_t w, uint32_t h);
+int efbBrightness(uint32_t* centre);
+bool efbDumpBmp(const char* path);
 uint32_t peekColorImpl(int x, int y);
 uint32_t peekZImpl(int x, int y);
 
@@ -112,10 +135,16 @@ struct RsxTex {
     int w, h;             // the GX texture's real size
     int pow2w, pow2h;     // the RSX canvas size
     uint32_t size;        // local bytes used
-    RsxTex() : offset(0), w(0), h(0), pow2w(0), pow2h(0), size(0) {}
+    uint32_t pitch;       // 0: swizzled; else linear with this pitch (EFB copies rendered by the GPU)
+    RsxTex() : offset(0), w(0), h(0), pow2w(0), pow2h(0), size(0), pitch(0) {}
 };
 
 void rsxTexInit();
+// EFB copy kept on the GPU: a linear local-memory texture for the copy at guest address `dest` (reused from frame
+// to frame). The caller renders the copy into it (offset, pitch); nothing is read back or written to guest memory.
+// `fill` >= 0: the caller wants it cleared to that byte instead; *needFill is false if it already is.
+bool rsxCopyTarget(const void* dest, int w, int h, uint32_t layout, int fill, uint32_t* offset, uint32_t* pitch,
+                   bool* needFill);
 // Bind map's GX texture (decode/upload on first use), set its sampler state on `unit` from the
 // BP texture-mode registers of the map, and report the GX size in outW/outH. Returns the upload
 // (white 1x1 when the map has no image). The returned texture's pow2 canvas is what the shader's

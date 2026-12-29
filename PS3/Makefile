@@ -15,6 +15,7 @@ SMS_STAGE ?= $(ROOT)/Reference/sms-xenon-languages/sms-xenon-source
 PPU_SRCS := \
 	$(ROOT)/Source/ps3/main_ps3.cpp \
 	$(ROOT)/Source/ps3/audio_ps3.cpp \
+	$(ROOT)/Source/ps3/spu_mix_ppu.cpp \
 	$(ROOT)/Source/ps3/lm_gx_platform_ps3.cpp \
 	$(ROOT)/Source/ps3/lm_language_ps3.cpp \
 	$(ROOT)/Source/ps3/fiber_ps3.c \
@@ -41,6 +42,13 @@ PPU_SRCS := \
 	$(ROOT)/Source/gxrsx/rsx_gx_render.cpp \
 	$(ROOT)/Source/gxrsx/rsx_gx_vertices.cpp \
 	$(ROOT)/Source/gxrsx/rsx_gx_tex.cpp \
+	$(ROOT)/Source/gxrsx/lm_tev.cpp \
+	$(ROOT)/Source/gxrsx/lm_xf.cpp \
+	$(ROOT)/Source/gxrsx/vp_builder.cpp \
+	$(ROOT)/Source/gxrsx/fp_assembler.cpp \
+	$(ROOT)/Source/gxrsx/fpasm/compilerfp.cpp \
+	$(ROOT)/Source/gxrsx/fpasm/fpparser.cpp \
+	$(ROOT)/Source/gxrsx/fpasm/parser.cpp \
 	$(ROOT)/Source/thirdparty/sms_gx/platform/gx/src/gx_api.cpp \
 	$(ROOT)/Source/thirdparty/sms_gx/platform/gx/src/gx_fifo.cpp \
 	$(ROOT)/Source/thirdparty/sms_gx/platform/gx/src/gx_vert.cpp \
@@ -60,7 +68,7 @@ PPU_TARGET := lm_ps3.elf
 
 VER := $(shell head -1 $(ROOT)/VERSION.txt 2>/dev/null || echo dev)
 GCC_PPU_CXXFLAGS += -DLM_PS3 -DTARGET_PC -DGEKKO -DLM_VERSION="\"$(VER)-ps3\"" \
-	-mfused-madd \
+	-mfused-madd -fno-strict-aliasing \
 	-I$(ROOT)/Source/ps3/shim \
 	-I$(ROOT)/Source/thirdparty/sms_gx/platform/gx/include \
 	-I$(ROOT)/Source/thirdparty/sms_gx/platform/gx/port_include \
@@ -71,7 +79,7 @@ GCC_PPU_CXXFLAGS += -DLM_PS3 -DTARGET_PC -DGEKKO -DLM_VERSION="\"$(VER)-ps3\"" \
 	-I$(ROOT)/Source/runtime \
 	-I$(ROOT)/Source/gxrsx \
 	-I$(ROOT)/Source
-GCC_PPU_CFLAGS += -DLM_PS3
+GCC_PPU_CFLAGS += -DLM_PS3 -fno-strict-aliasing
 
 PPU_LIBS += $(CELL_TARGET_PATH)/ppu/lib/libgcm_cmd.a \
 			$(CELL_TARGET_PATH)/ppu/lib/libgcm_sys_stub.a
@@ -101,11 +109,24 @@ $(FIBER_ASM_OBJ): $(ROOT)/Source/ps3/fiber_switch.S
 	@mkdir -p $(dir $@)
 	$(PPU_CCAS) -c $(PPU_ASFLAGS) $< -o $@
 
+# --- the sound mixer's SPU program (embedded like the shaders) ---------------
+LM_SPU_BIN := $(CELL_SDK)/host-win32/spu/bin
+LM_OBJCOPY := $(CELL_SDK)/host-win32/ppu/bin/ppu-lv2-objcopy.exe
+LM_SPU_FLAGS := -O2 -DLM_SPU -fno-strict-aliasing -I$(ROOT)/Source/ps3/spu/shim
+SPU_MIX_OBJ := $(OBJS_DIR)/spu/spu_mix.o
+$(SPU_MIX_OBJ): $(ROOT)/Source/ps3/spu/spu_mix.cpp $(ROOT)/Source/ps3/spu/spu_main.c \
+		$(ROOT)/Source/ps3/spu_mix_shared.h $(ROOT)/Source/thirdparty/sms_audio/dsp_mixer.cpp
+	@mkdir -p $(dir $@)
+	$(LM_SPU_BIN)/spu-lv2-gcc.exe -O2 -std=gnu99 -c $(ROOT)/Source/ps3/spu/spu_main.c -o $(dir $@)spu_main.o
+	$(LM_SPU_BIN)/spu-lv2-g++.exe $(LM_SPU_FLAGS) -std=gnu++98 -fno-exceptions -fno-rtti -c $(ROOT)/Source/ps3/spu/spu_mix.cpp -o $(dir $@)spu_mixer.o
+	$(LM_SPU_BIN)/spu-lv2-g++.exe $(dir $@)spu_main.o $(dir $@)spu_mixer.o -lm -o $(dir $@)spu_mix.elf
+	cd $(dir $@) && $(LM_OBJCOPY) -I binary -O elf64-powerpc-celloslv2 -B powerpc spu_mix.elf spu_mix.o
+
 include $(CELL_MK_DIR)/sdk.target.mk
 
-PPU_OBJS += $(SHADER_OBJS) $(FIBER_ASM_OBJ)
+PPU_OBJS += $(SHADER_OBJS) $(FIBER_ASM_OBJ) $(SPU_MIX_OBJ)
 # The elf rule's prerequisites were fixed at include time; depend on the extra objects explicitly.
-$(PPU_TARGET): $(SHADER_OBJS) $(FIBER_ASM_OBJ)
+$(PPU_TARGET): $(SHADER_OBJS) $(FIBER_ASM_OBJ) $(SPU_MIX_OBJ)
 
 clean-local: ppu-clean ppu-prx-clean spu-clean cg-clean $(MK_TARGET_CLEAN) user-clean clean-objs
 	rm -rf $(OBJS_DIR)/shaders

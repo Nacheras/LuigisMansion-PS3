@@ -1,0 +1,13 @@
+// std::atomic for the SPU build of dsp_mixer.cpp: one thread, so plain values.
+#pragma once
+namespace std {
+enum memory_order { memory_order_relaxed, memory_order_seq_cst };
+template <typename T>
+struct atomic {
+    T _v;
+    atomic() : _v(T()) {}
+    explicit atomic(T v) : _v(v) {}
+    void store(T v, memory_order) { _v = v; }
+    T load(memory_order) const { return _v; }
+};
+}

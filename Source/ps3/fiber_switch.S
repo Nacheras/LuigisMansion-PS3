@@ -1,19 +1,17 @@
-/* Fiber context switch for the PS3 PPU (PowerPC 64, Cell LV2 / SVR4 ABI), the SwitchToFiber of
- * Source/hle/hle_thread.cpp. Saves the callee-saved set (r14-r31, f20-f31, v20-v31, lr, cr, sp)
+/* Fiber context switch for the PS3 PPU (Cell LV2 ABI: 64-bit regs, 32-bit pointers, 8-byte function
+ * descriptors {u32 code, u32 toc}). Saves the callee-saved set (r2, r14-r31, f20-f31, v20-v31, lr, cr, sp)
  * of `from` (r3) and restores `to` (r4), then branches to to's lr on to's stack.
- * Guest fibers only switch on the main PPU thread, like the Xbox 360 port's fibers.
- * Register names are numeric: the SCE assembler does not take the rN/fN/vN spellings.
- * struct LmFiber { void* stack; size_t stackSize; void (*entry)(void*); void* arg; ctx... }
- * ctx layout (byte offsets from the LmFiber base, mirrored by fiber_ps3.c):
- *   0 stack, 8 stackSize, 16 entry, 24 arg, 32 sp, 40 lr, 48 cr (u32) + pad,
- *   56 r14..r31 (18*8), 200 f20..f31 (12*8), 296 v20..v31 (12*16) */
+ * ALL context fields are 64-bit so the layout does not depend on pointer size (fiber_ps3.c checks it):
+ *   0 sp, 8 lr, 16 cr, 24 r2(toc), 32 r14..r31 (18*8), 176 f20..f31 (12*8), 272 v20..v31 (12*16)
+ * v20 is at 272 = 16*17: 16-byte aligned as long as the LmFiber base is (stvx/lvx ignore the low 4 bits). */
 	.section ".text"
-#define CTX_SP 32
-#define CTX_LR 40
-#define CTX_CR 48
-#define CTX_R14 56
-#define CTX_F20 200
-#define CTX_V20 296
+#define CTX_SP 0
+#define CTX_LR 8
+#define CTX_CR 16
+#define CTX_TOC 24
+#define CTX_R14 32
+#define CTX_F20 176
+#define CTX_V20 272
 
 	.section ".opd","aw"
 	.align 2
@@ -33,8 +31,9 @@ lm_fiber_switch_asm:
 	mflr	0
 	std	0, CTX_LR(9)
 	mfcr	0
-	stw	0, CTX_CR(9)
+	std	0, CTX_CR(9)
 	std	1, CTX_SP(9)
+	std	2, CTX_TOC(9)
 	std	14, CTX_R14+0(9)
 	std	15, CTX_R14+8(9)
 	std	16, CTX_R14+16(9)
@@ -92,6 +91,7 @@ lm_fiber_switch_asm:
 	/* restore to */
 	ld	0, CTX_CR(10)
 	mtcr	0
+	ld	2, CTX_TOC(10)
 	ld	14, CTX_R14+0(10)
 	ld	15, CTX_R14+8(10)
 	ld	16, CTX_R14+16(10)
@@ -151,8 +151,8 @@ lm_fiber_switch_asm:
 	ld	1, CTX_SP(10)
 	blr
 
-/* First entry of a created fiber: r30 = arg, r31 = entry (set by lm_fiber_create). Calls entry(arg);
- * our guest thread trampoline never returns (it reschedules or fatals), so park here if it ever does. */
+/* First entry of a created fiber: r30 = arg, r31 = ADDRESS OF entry's FUNCTION DESCRIPTOR (set by
+ * lm_fiber_create). A C function pointer on the PS3 points to {u32 code, u32 toc}, not to code: load both. */
 	.section ".opd","aw"
 	.align 2
 	.globl lm_fiber_trampoline
@@ -165,7 +165,9 @@ lm_fiber_trampoline:
 	.section ".text"
 .lm_fiber_trampoline:
 	mr	3,30
-	mtctr	31
+	lwz	0,0(31)
+	lwz	2,4(31)
+	mtctr	0
 	bctrl
 .Lpark:
 	b	.Lpark

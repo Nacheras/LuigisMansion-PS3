@@ -26,6 +26,10 @@ bool boot_load_dol(const char* path, u32* entry) {
     *entry = be32(hdr + 224);
     fclose(f);
     lm_log("[boot] bss %08X size %06X, entry %08X", bss, bssSize, *entry);
+    // Bring-up: the .sdata2 float constants JAudio's timer reads (r2 = 804CEFC0) and the .sdata global at r13-0x668 (r13 = 804C5620).
+    for (u32 a = 0x804CAB80; a < 0x804CAC00; a += 16)
+        lm_log("[boot] const %08X: %08X %08X %08X %08X", a, be32(hostp(a)), be32(hostp(a + 4)), be32(hostp(a + 8)), be32(hostp(a + 12)));
+    lm_log("[boot] const 804C4FB0: %08X %08X %08X %08X", be32(hostp(0x804C4FB0)), be32(hostp(0x804C4FB4)), be32(hostp(0x804C4FB8)), be32(hostp(0x804C4FBC)));
     return true;
 }
 

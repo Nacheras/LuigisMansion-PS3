@@ -2,7 +2,7 @@
 // (XAudio2 there). The game side (Source/hle/hle_audio.cpp) pushes every AI block into the same
 // FIFO; a host thread here takes blocks at the port's fixed 48 kHz, resampling the game's rate
 // (32 kHz) by linear interpolation, and writes them into the port's shared-memory blocks
-// (the fast-feed pattern of the SDK's playaudio sample): each block is planar [L 256][R 256] floats.
+// (the fast-feed pattern of the SDK's playaudio sample): each block is 256 interleaved [L R] float pairs.
 #include "../runtime/log.h"
 #include "lm_ps3_platform.h"
 #include <cell/audio.h>
@@ -23,7 +23,7 @@ volatile unsigned g_underruns = 0;
 uint32_t g_port = 0;
 bool g_open = false;
 int g_rate = 48000;
-float* g_portAddr = 0;             // shared port memory: kPortBlocks x [L,R] x 256 floats
+float* g_portAddr = 0;             // shared port memory: kPortBlocks x 256 x [L,R] floats
 volatile uint64_t* g_readIndex = 0;  // block the hardware is reading now
 
 void fill_block(float* dst) {
@@ -36,8 +36,6 @@ void fill_block(float* dst) {
     if ((int)avail < need && phase >= double(avail)) {
         g_underruns++;
     }
-    float* L = dst;
-    float* R = dst + kBlockSamples;
     for (int i = 0; i < kBlockSamples; i++) {
         const unsigned pos = rd + (unsigned)phase;
         const double fracPart = phase - (double)(unsigned)phase;  // in [0, 1)
@@ -53,37 +51,34 @@ void fill_block(float* dst) {
             r1 = g_fifo[k + 1];
         }
         const float f = (float)fracPart;
-        L[i] = (l0 + (l1 - l0) * f) * (1.0f / 32768.0f);
-        R[i] = (r0 + (r1 - r0) * f) * (1.0f / 32768.0f);
+        // Interleaved, as the port reads it. Written as two separate halves (all L, then all R), each ear got
+        // every other sample: everything an octave up, twice in a row (squeaky voices, "tinned" sound).
+        dst[i * 2] = (l0 + (l1 - l0) * f) * (1.0f / 32768.0f);
+        dst[i * 2 + 1] = (r0 + (r1 - r0) * f) * (1.0f / 32768.0f);
         phase += step;
     }
     // Advance the read counter past what was consumed, in whole frames.
-    const unsigned whole = (unsigned)phase;
+    unsigned whole = (unsigned)phase;
     phase -= whole;
+    // Never past the writer. Going past it wrapped "queued" (g_wr - g_rd) to about 4 billion after the first
+    // underrun: the game then ran its audio 5% slow for good and the port played stale parts of the ring.
+    if (whole > avail) whole = avail;
     __sync_synchronize();
     g_rd = rd + whole;
 }
 
 void audio_thread(uint64_t) {
-    uint64_t last = 0;
-    unsigned nextWrite = 0;
-    bool primed = false;
+    const unsigned kAhead = 4;  // blocks kept ready in front of the one being played (about 21 ms)
+    unsigned block = ((unsigned)*g_readIndex + 1) % kPortBlocks;  // the next one to write
     for (;;) {
-        const uint64_t cur = *g_readIndex;
-        if (cur == last && primed) {
-            sys_timer_usleep(500);
+        const unsigned ready = (block + kPortBlocks - (unsigned)*g_readIndex) % kPortBlocks;
+        if (ready > kAhead) {
+            sys_timer_usleep(1000);
             continue;
         }
-        last = cur;
-        // Fill every block the hardware has passed since last time (normally one).
-        do {
-            if (g_open) {
-                fill_block(g_portAddr + nextWrite * kBlockSamples * 2);
-                __sync_synchronize();
-            }
-            nextWrite = (nextWrite + 1) % kPortBlocks;
-            primed = true;
-        } while (nextWrite != (unsigned)((cur + 1) % kPortBlocks));
+        fill_block(g_portAddr + block * kBlockSamples * 2);
+        __sync_synchronize();
+        block = (block + 1) % kPortBlocks;
     }
 }
 

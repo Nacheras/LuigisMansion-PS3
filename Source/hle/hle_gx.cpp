@@ -19,7 +19,8 @@ static void draw_done_now(Ctx& c, u32 cb) {
     guest_call_args(c, cb, 0, 0);
     c.msr = msr;
 }
-HLE_FUNC(GXDrawDone) { draw_done_now(c, s_drawDoneCb); }
+void lm_gx_draw_done();  // lm_gx_glue.cpp: waits for the render thread (LM_GX_THREAD)
+HLE_FUNC(GXDrawDone) { lm_gx_draw_done(); draw_done_now(c, s_drawDoneCb); }
 HLE_FUNC(GXSetDrawDone) { irq_post(draw_done_irq, s_drawDoneCb, 0, 0); }
 HLE_FUNC(GXWaitDrawDone) { (void)c; }  // the callback was already posted by GXSetDrawDone
 HLE_FUNC(GXSetDrawSync) {
@@ -80,6 +81,7 @@ HLE_FUNC(GXCopyDisp) {
     if (s_copyDisp <= 3) lm_log("[gx] GXCopyDisp(dest %08X, clear %u) #%u, lr %08X (%s)", c.r[3], c.r[4], s_copyDisp, c.lr, sym_name(c.lr));
     hook_call_original(c, "GXCopyDisp");
     void lm_gx_display_copy();
+    void vi_frame_yield(Ctx& c);
     void lm_shadow_pass_frame_end();
     lm_shadow_pass_frame_end();
 #if !defined(LM_TRACE)
@@ -90,4 +92,5 @@ HLE_FUNC(GXCopyDisp) {
 #else
     lm_gx_display_copy();
 #endif
+    vi_frame_yield(c);
 }

@@ -10,7 +10,12 @@ volatile u32 g_irqPending = 0;
 GuestFn* g_hooks = 0;
 u8* g_hookBusy = 0;
 
+#if defined(LM_PS3)
+static u8 s_lockedCache[kLockedCacheSize] __attribute__((aligned(128)));
+#else
 static u8 s_lockedCache[kLockedCacheSize];
+#endif
+u8* lm_locked_cache() { return s_lockedCache; }  // for the native matrix functions (hle/hle_perf.cpp)
 static GuestFn* s_dispatch = 0;  // one slot per 4 bytes of the text range
 static u32 s_textLo = 0, s_textHi = 0;
 

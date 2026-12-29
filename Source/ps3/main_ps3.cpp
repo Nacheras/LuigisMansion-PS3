@@ -86,6 +86,7 @@ int main(int argc, char* argv[]) {
     lm_language_choose();
 
     extern bool lm_gx_init(void* mem, u32 memSize);
+    lm_log("[gx] lm_gx_init start"); lm_log_flush();
     if (!lm_gx_init(g_mem, kMem1Size)) lm_log("[gx] RSX renderer init failed: continuing without picture");
     else lm_log("[gx] renderer ready (sms_gx core + RSX back end)");
 

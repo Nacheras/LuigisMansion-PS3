@@ -4,6 +4,7 @@
 #include "runtime.h"
 #include <stdio.h>
 #include <stdarg.h>
+#include <string.h>
 
 u32 g_traceRing[256];
 u32 g_tracePos = 0;
@@ -183,7 +184,33 @@ void lm_log_flush() {
     UNLOCK();
 }
 
+// Release build: the periodic and per-event reports are left out of the log (not even formatted). Start-up,
+// errors and warnings stay. LM_DEBUG=1 in lm_env.txt writes everything again, to look into a problem.
+#if defined(LM_PS3)
+extern "C" char* getenv(const char* name);  // lm_env.txt
+static bool quiet(const char* fmt) {
+    static const char* const kReports[] = {
+        "[perf]", "[gxt] per frame", "[tex] binds", "[tex] %u uploads", "[tex] upload map", "[rsx] stats", "[rsx] probe",
+        "[rsx] drops", "[rsx] scissor regs", "[rsx] copy tex", "[rsx] draw #", "[rsx] generated fp #", "[rsx] fp variant",
+        "[vi] %u retraces", "[spu] 2000", "[mix]", "[audio] %u AI", "[audio] %u subframes", "[audio] DSP frame",
+        "[audio] voice", "[audio] Jac_imixcopy(", "[dl]", "[mtx] %s: %u calls", "[dvd] read %08X", "[os] send",
+        "[os] recv", "[os] thread %08X created", "[pad] raw", "[pad] port %d buttons", "[diag]", "[dc]", "[mmio]"};
+    unsigned i = 0;
+    while (i < sizeof(kReports) / sizeof(kReports[0]) && strncmp(fmt, kReports[i], strlen(kReports[i])) != 0) i++;
+    if (i == sizeof(kReports) / sizeof(kReports[0])) return false;
+    static int s_debug = -1;  // asked at the first report: lm_env.txt can be read by then
+    if (s_debug < 0) {
+        const char* e = getenv("LM_DEBUG");
+        s_debug = (e && e[0] == '1') ? 1 : 0;
+    }
+    return s_debug == 0;
+}
+#else
+static bool quiet(const char*) { return false; }
+#endif
+
 static void vlog(const char* fmt, va_list ap) {
+    if (quiet(fmt)) return;
     char line[1024];
     int n = _vsnprintf(line, sizeof(line) - 2, fmt, ap);
     if (n < 0 || n > (int)sizeof(line) - 2) n = (int)sizeof(line) - 2;

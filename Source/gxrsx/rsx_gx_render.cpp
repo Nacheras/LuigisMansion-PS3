@@ -18,6 +18,8 @@
 
 using namespace cell::Gcm;
 
+extern volatile uint32_t g_lmRtFn;  // runtime/prof.cpp: what the render thread is doing
+
 namespace gx {
 
 uint32_t g_displayFrames = 0;
@@ -36,6 +38,8 @@ uint32_t g_efbColorOffset = 0, g_efbDepthOffset = 0, g_efbColorPitch = 0, g_efbD
 uint32_t g_dispW = 1280, g_dispH = 720;
 uint32_t g_dispColorOffset[2] = {0, 0}, g_dispPitch = 0;
 int g_dispIndex = 0;
+uint32_t g_dbgFlush = 0, g_dbgDrawn = 0, g_dbgDropped = 0;
+uint32_t g_dbgDropScissor = 0, g_dbgDropCull = 0, g_dbgLastTL = 0, g_dbgLastBR = 0, g_dbgLastGen = 0;
 static bool s_ready = false;
 static bool s_flippedOnce = false;
 static uint32_t s_efbGen = 1;
@@ -66,6 +70,7 @@ uint32_t allocLocal(uint32_t size, uint32_t align, void** cpuPtr) {
 }
 
 void localResetTextures() { s_localOffset = s_localTexBase; }
+uint32_t localTexFreeBytes() { return s_localSize > s_localOffset ? s_localSize - s_localOffset : 0; }
 
 static uint32_t allocFixed(uint32_t size, uint32_t align, void** cpuPtr) {
     const uint32_t aligned = (s_localOffset + align - 1) & ~(align - 1);
@@ -75,7 +80,43 @@ static uint32_t allocFixed(uint32_t size, uint32_t align, void** cpuPtr) {
 }
 
 void gpuFinish() {
-    if (s_ready) cellGcmFinish(1);
+    // cellGcmFinish waits for the reference value to equal its argument: it must change on every call, or a repeat
+    // of the previous value returns at once without the GPU being done.
+    static uint32_t s_ref = 1;
+    if (!s_ready) return;
+    const uint32_t fn = g_lmRtFn;
+    g_lmRtFn = 2;  // [prof] waiting for the RSX
+    cellGcmFinish(++s_ref);
+    g_lmRtFn = fn;
+}
+
+// ------------------------------------------------------------------ RSX-visible main memory pool
+static uint8_t* s_mainBase = 0;
+static uint32_t s_mainOff = 0, s_mainSize = 0, s_mainUsed = 0;
+
+static bool mainPoolInit() {
+    const uint32_t kPool = 64u * 1024u * 1024u;  // 1 MiB multiple, 1 MiB aligned (cellGcmMapMainMemory rules)
+    s_mainBase = (uint8_t*)memalign(1024 * 1024, kPool);
+    if (!s_mainBase) { lm_log("[rsx] main pool: memalign(%u MiB) failed", kPool >> 20); return false; }
+    const int32_t r = cellGcmMapMainMemory(s_mainBase, kPool, &s_mainOff);
+    if (r != CELL_OK) { lm_log("[rsx] main pool: cellGcmMapMainMemory failed (0x%08X)", (unsigned)r); return false; }
+    s_mainSize = kPool;
+    s_mainUsed = 0;
+    lm_log("[rsx] main pool: %u MiB mapped at %p (io offset %u)", kPool >> 20, (void*)s_mainBase, s_mainOff);
+    return true;
+}
+
+uint8_t* mainAlloc(size_t size, size_t align, uint32_t* gcmOffset) {
+    if (!s_mainBase) return 0;
+    if (align < 16) align = 16;
+    const uint32_t at = uint32_t((s_mainUsed + align - 1) & ~(align - 1));
+    if (size_t(at) + size > s_mainSize) {
+        lm_log("[rsx] main pool exhausted (%u + %u of %u)", at, (unsigned)size, s_mainSize);
+        return 0;
+    }
+    s_mainUsed = at + uint32_t(size);
+    if (gcmOffset) *gcmOffset = s_mainOff + at;
+    return s_mainBase + at;
 }
 
 void setEfbSurface() {
@@ -102,14 +143,22 @@ void setEfbSurface() {
     sf.x = 0;
     sf.y = 0;
     cellGcmSetSurface(&sf);
+    // The scissor is not part of the surface: keep it to the whole target (the game's draws set their own).
+    cellGcmSetScissor(0, 0, EFB_W, EFB_H);
 }
 
-void setBlitSurface(uint32_t colorOffset, uint32_t pitch, uint32_t w, uint32_t h, bool withDepth) {
+void cacheInvalidate(const void* p, size_t n) {
+    const uintptr_t a = uintptr_t(p) & ~uintptr_t(127), e = uintptr_t(p) + n;
+    for (uintptr_t i = a; i < e; i += 128) __asm__ volatile("dcbf 0,%0" : : "r"(i) : "memory");
+    __asm__ volatile("sync" : : : "memory");
+}
+
+void setBlitSurface(uint32_t colorOffset, uint32_t pitch, uint32_t w, uint32_t h, bool withDepth, bool inMain) {
     CellGcmSurface sf;
     memset(&sf, 0, sizeof(sf));
     sf.colorFormat = CELL_GCM_SURFACE_A8R8G8B8;
     sf.colorTarget = CELL_GCM_SURFACE_TARGET_0;
-    sf.colorLocation[0] = CELL_GCM_LOCATION_LOCAL;
+    sf.colorLocation[0] = inMain ? CELL_GCM_LOCATION_MAIN : CELL_GCM_LOCATION_LOCAL;
     sf.colorOffset[0] = colorOffset;
     sf.colorPitch[0] = pitch;
     for (int i = 1; i < 4; i++) {
@@ -135,6 +184,9 @@ void setBlitSurface(uint32_t colorOffset, uint32_t pitch, uint32_t w, uint32_t h
     sf.x = 0;
     sf.y = 0;
     cellGcmSetSurface(&sf);
+    // Blits/presents cover the whole target: a scissor left by the last game draw (e.g. 640x480 on a
+    // 1920x1080 display) would cut the picture down to a corner.
+    cellGcmSetScissor(0, 0, uint16_t(w), uint16_t(h));
 }
 
 // ------------------------------------------------------------------ embedded shaders
@@ -195,6 +247,13 @@ static bool loadFpProg(FpProg& out, const ShaderBin& bin, int stages, bool withI
     out.withInd = withInd;
     out.prog = (CGprogram)(const void*)bin.start;
     if (!out.prog) return false;
+    {
+        static int s_n = 0;
+        lm_log("[rsx] fp variant %d: %u stages ind %d at %p, %u bytes, align16 %u", s_n++, (unsigned)stages, withInd ? 1 : 0,
+               (const void*)bin.start, (unsigned)((const char*)bin.end - (const char*)bin.start), (unsigned)((uintptr_t)bin.start & 15));
+        lm_log_flush();
+        if ((const char*)bin.end - (const char*)bin.start < 64) { lm_log("[rsx]   shader binary empty: skipped"); return false; }
+    }
     cellGcmCgInitProgram(out.prog);
     void* ucode = 0;
     uint32_t usize = 0;
@@ -348,6 +407,11 @@ void uploadFpConsts(FpProg& p) {
 static float* g_blitVerts = 0;  // pos(4) + uv(4) per vertex, two triangles (main memory, rewritten per blit)
 static uint32_t g_blitVertsOffset = 0;
 static int g_blitTexUnit = -1, g_clearUnit = -1, g_depthUnit = -1;
+// The RSX reads the quad vertices from main memory LATER than the PPU writes them: a single shared buffer made
+// every blit/clear draw with the vertices of the LAST one queued (presentEfb followed by clearRect drew the display
+// blit with the clear quad = 480/528 of the screen height, uv 0). One slot per quad, used round-robin.
+enum { kBlitSlots = 1024, kBlitSlotBytes = 256 };
+static uint32_t g_blitSlot = 0;
 
 static void setBlitVerts(float cx0, float cy0, float cx1, float cy1, float u0, float v0, float u1, float v1, float z) {
     // Two triangles over the clip rectangle (x right, y up in clip space).
@@ -355,20 +419,22 @@ static void setBlitVerts(float cx0, float cy0, float cx1, float cy1, float u0, f
         {cx0, cy1, z, 1.0f, u0, v0, 0, 0}, {cx1, cy1, z, 1.0f, u1, v0, 0, 0}, {cx0, cy0, z, 1.0f, u0, v1, 0, 0},
         {cx1, cy1, z, 1.0f, u1, v0, 0, 0}, {cx1, cy0, z, 1.0f, u1, v1, 0, 0}, {cx0, cy0, z, 1.0f, u0, v1, 0, 0},
     };
-    memcpy(g_blitVerts, vv, sizeof(vv));
+    g_blitSlot = (g_blitSlot + 1) & (kBlitSlots - 1);
+    memcpy((uint8_t*)g_blitVerts + size_t(g_blitSlot) * kBlitSlotBytes, vv, sizeof(vv));
 }
 
+void rsxTexUnitsDirty();  // rsx_gx_tex.cpp
+
 // Bind the EFB (colour or depth) as a texture on `unit` (pitch surface, linear).
-static void bindEfbTexture(int unit, bool depth, bool linear) {
+// Depth is read through an A8R8G8B8 view of the Z24S8 buffer: A = z bits 23..16, R = 15..8, G = 7..0, B = stencil.
+// The remap turns that into RGB = the 24 depth bits, or, for the shadow map (zAsIA8), into what a Z16 copy read as
+// IA8 gives: RGB = bits 23..16, A = bits 15..8.
+static void bindEfbTexture(int unit, bool depth, bool linear, bool zAsIA8 = false) {
+    rsxTexUnitsDirty();
     CellGcmTexture t;
     memset(&t, 0, sizeof(t));
-    if (depth) {
-        t.format = CELL_GCM_TEXTURE_DEPTH24_D8_FLOAT | CELL_GCM_TEXTURE_NR;
-        t.pitch = g_efbDepthPitch;
-    } else {
-        t.format = CELL_GCM_TEXTURE_A8R8G8B8 | CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_NR;
-        t.pitch = g_efbColorPitch;
-    }
+    t.format = CELL_GCM_TEXTURE_A8R8G8B8 | CELL_GCM_TEXTURE_LN | CELL_GCM_TEXTURE_NR;
+    t.pitch = depth ? g_efbDepthPitch : g_efbColorPitch;
     t.mipmap = 1;
     t.dimension = CELL_GCM_TEXTURE_DIMENSION_2;
     t.cubemap = CELL_GCM_FALSE;
@@ -377,6 +443,14 @@ static void bindEfbTexture(int unit, bool depth, bool linear) {
                                   CELL_GCM_TEXTURE_REMAP_FROM_G, CELL_GCM_TEXTURE_REMAP_FROM_B,
                                   CELL_GCM_TEXTURE_REMAP_REMAP, CELL_GCM_TEXTURE_REMAP_REMAP,
                                   CELL_GCM_TEXTURE_REMAP_REMAP, CELL_GCM_TEXTURE_REMAP_REMAP);
+    if (depth)  // source channel of the result's A, R, G, B
+        t.remap = CELL_GCM_REMAP_MODE(CELL_GCM_TEXTURE_REMAP_ORDER_XYXY,
+                                      zAsIA8 ? CELL_GCM_TEXTURE_REMAP_FROM_R : CELL_GCM_TEXTURE_REMAP_FROM_B,
+                                      CELL_GCM_TEXTURE_REMAP_FROM_A,
+                                      zAsIA8 ? CELL_GCM_TEXTURE_REMAP_FROM_A : CELL_GCM_TEXTURE_REMAP_FROM_R,
+                                      zAsIA8 ? CELL_GCM_TEXTURE_REMAP_FROM_A : CELL_GCM_TEXTURE_REMAP_FROM_G,
+                                      CELL_GCM_TEXTURE_REMAP_REMAP, CELL_GCM_TEXTURE_REMAP_REMAP,
+                                      CELL_GCM_TEXTURE_REMAP_REMAP, CELL_GCM_TEXTURE_REMAP_REMAP);
     t.width = EFB_W;
     t.height = EFB_H;
     t.depth = 1;
@@ -400,8 +474,11 @@ void setViewportFull(uint32_t w, uint32_t h) {
 }
 
 static void drawBlitQuad() {
-    cellGcmSetVertexDataArray(0, 0, 32, 4, CELL_GCM_VERTEX_F, CELL_GCM_LOCATION_MAIN, g_blitVertsOffset);
-    cellGcmSetVertexDataArray(1, 0, 32, 4, CELL_GCM_VERTEX_F, CELL_GCM_LOCATION_MAIN, g_blitVertsOffset + 16);
+    // Face culling is game state (set per draw in rsx_gx_vertices.cpp): the blit/clear quads must never inherit it.
+    cellGcmSetCullFaceEnable(CELL_GCM_FALSE);
+    const uint32_t slotOff = g_blitVertsOffset + g_blitSlot * kBlitSlotBytes;
+    cellGcmSetVertexDataArray(0, 0, 32, 4, CELL_GCM_VERTEX_F, CELL_GCM_LOCATION_MAIN, slotOff);
+    cellGcmSetVertexDataArray(1, 0, 32, 4, CELL_GCM_VERTEX_F, CELL_GCM_LOCATION_MAIN, slotOff + 16);
     for (int i = 2; i < 16; i++)
         cellGcmSetVertexDataArray(uint32_t(i), 0, 1, 0, CELL_GCM_VERTEX_F, CELL_GCM_LOCATION_LOCAL, 0);
     cellGcmSetDrawArrays(CELL_GCM_PRIMITIVE_TRIANGLES, 0, 6);
@@ -410,23 +487,19 @@ static void drawBlitQuad() {
 // Blit an EFB rectangle into the current target (surface+viewport already set to the full target).
 // The quad covers clip rect (cx0,cy0)-(cx1,cy1) (y up) with the rectangle's uv.
 static void blitEfbRectImpl(int x, int y, int w, int h, bool depthSrc, bool nearest,
-                            float cx0, float cy0, float cx1, float cy1) {
+                            float cx0, float cy0, float cx1, float cy1, bool zAsIA8 = false) {
     const float u0 = float(x) / float(EFB_W), u1 = float(x + w) / float(EFB_W);
     const float v0 = float(y) / float(EFB_H), v1 = float(y + h) / float(EFB_H);
     setBlitVerts(cx0, cy0, cx1, cy1, u0, v0, u1, v1, 0.0f);
     cellGcmSetVertexProgram(g_blitVs, g_blitVsUcode);
+    g_xfVpDirty = true;
     cellGcmSetBlendEnable(CELL_GCM_FALSE);
     cellGcmSetDepthTestEnable(CELL_GCM_FALSE);
     cellGcmSetDepthMask(CELL_GCM_FALSE);
     cellGcmSetColorMask(CELL_GCM_COLOR_MASK_R | CELL_GCM_COLOR_MASK_G | CELL_GCM_COLOR_MASK_B | CELL_GCM_COLOR_MASK_A);
-    if (depthSrc) {
-        cellGcmSetFragmentProgram(g_depthFp, g_depthFpOffset);
-        bindEfbTexture(g_depthUnit, true, false);
-    } else {
-        cellGcmSetFragmentProgram(g_blitFp, g_blitFpOffset);
-        bindEfbTexture(g_blitTexUnit, false, !nearest);
-    }
-    cellGcmSetUpdateFragmentProgramParameter(depthSrc ? g_depthFpOffset : g_blitFpOffset);
+    cellGcmSetFragmentProgram(g_blitFp, g_blitFpOffset);
+    bindEfbTexture(g_blitTexUnit, depthSrc, !depthSrc && !nearest, zAsIA8);
+    cellGcmSetUpdateFragmentProgramParameter(g_blitFpOffset);
     drawBlitQuad();
 }
 
@@ -434,17 +507,64 @@ void blitEfbRect(int x, int y, int w, int h, bool depthSrc, bool nearest) {
     blitEfbRectImpl(x, y, w, h, depthSrc, nearest, -1.0f, -1.0f, 1.0f, 1.0f);
 }
 
+// The shadow map: the depth of an EFB rectangle, as the IA8 texture the game reads it as.
+void blitEfbShadowZ(int x, int y, int w, int h) {
+    cellGcmSetInvalidateTextureCache(CELL_GCM_INVALIDATE_TEXTURE);  // the depth buffer was just drawn to
+    blitEfbRectImpl(x, y, w, h, true, true, -1.0f, -1.0f, 1.0f, 1.0f, true);
+}
+
 static void waitFlip() {
     while (cellGcmGetFlipStatus() != 0) sys_timer_usleep(300);
     cellGcmResetFlipStatus();
 }
 
+extern "C" char* getenv(const char* name);  // lm_env.txt
+// LM_RSX_TEST in lm_env.txt (bring-up): 1 = present a solid magenta frame instead of the EFB (tests display/flip),
+// 2 = clear the display red first, then blit the EFB (red borders = the blit's letterbox is outside the picture),
+// 3 = no EFB: four coloured quadrants (top-left red, top-right green, bottom-left blue, bottom-right white) drawn with
+//     scissored clears, to check the display's coordinate system and size,
+// 4 = clear red, then blit the EFB over the WHOLE display (no letterbox): if the EFB is black the screen turns black.
+static int rsxTestMode() {
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("LM_RSX_TEST"); m = e ? atoi(e) : 0; if (m) lm_log("[rsx] LM_RSX_TEST=%d", m); }
+    return m;
+}
+
+static void efbStatsLog(int x, int y, int w, int h);
+
 void presentEfb(int x, int y, int w, int h) {
     const uint32_t W = g_dispW, H = g_dispH;
+    {
+        static int on = -1;
+        static uint32_t n = 0;
+        if (on < 0) { const char* e = getenv("LM_RSX_STATS"); on = (e && atoi(e)) ? 1 : 0; }
+        static uint64_t s_lastStatTb = 0;
+        uint64_t nowTb; __asm__ volatile("mftb %0" : "=r"(nowTb));
+        if (on && (++n <= 3 || n % 120 == 0 || nowTb - s_lastStatTb > 8ull * 79800000ull)) { s_lastStatTb = nowTb; efbStatsLog(x, y, w, h); }
+    }
     setBlitSurface(g_dispColorOffset[g_dispIndex], g_dispPitch, W, H, false);
     setViewportFull(W, H);
+    const int testMode = rsxTestMode();
+    if (testMode) {
+        cellGcmSetColorMask(CELL_GCM_COLOR_MASK_R | CELL_GCM_COLOR_MASK_G | CELL_GCM_COLOR_MASK_B | CELL_GCM_COLOR_MASK_A);
+        const uint32_t all = CELL_GCM_CLEAR_R | CELL_GCM_CLEAR_G | CELL_GCM_CLEAR_B | CELL_GCM_CLEAR_A;
+        if (testMode == 3) {
+            const uint16_t hw = uint16_t(W / 2), hh = uint16_t(H / 2);
+            const uint32_t cols[4] = {0xFFFF0000u, 0xFF00FF00u, 0xFF0000FFu, 0xFFFFFFFFu};  // ARGB: red green blue white
+            const uint16_t qx[4] = {0, hw, 0, hw}, qy[4] = {0, 0, hh, hh};
+            for (int i = 0; i < 4; i++) {
+                cellGcmSetScissor(qx[i], qy[i], hw, hh);
+                cellGcmSetClearColor(cols[i]);
+                cellGcmSetClearSurface(all);
+            }
+            cellGcmSetScissor(0, 0, uint16_t(W), uint16_t(H));
+        } else {
+            cellGcmSetClearColor(testMode == 1 ? 0xFFFF00FFu : 0xFFFF0000u);  // ARGB
+            cellGcmSetClearSurface(all);
+        }
+    }
     // Letterbox the copy rectangle in the display (fit, centred).
-    const float rectAspect = float(w) / float(h);
+    const float rectAspect = float(w) / float(h) * g_widescreen;
     const float dispAspect = float(W) / float(H);
     float dw = float(W), dh = float(H);
     if (rectAspect > dispAspect)
@@ -454,7 +574,10 @@ void presentEfb(int x, int y, int w, int h) {
     const float dx = (float(W) - dw) * 0.5f, dy = (float(H) - dh) * 0.5f;
     const float cx0 = dx / float(W) * 2.0f - 1.0f, cx1 = (dx + dw) / float(W) * 2.0f - 1.0f;
     const float cy1 = 1.0f - dy / float(H) * 2.0f, cy0 = 1.0f - (dy + dh) / float(H) * 2.0f;
-    blitEfbRectImpl(x, y, w, h, false, false, cx0, cy0, cx1, cy1);
+    if (testMode == 4)
+        blitEfbRectImpl(x, y, w, h, false, false, -1.0f, -1.0f, 1.0f, 1.0f);
+    else if (testMode != 1 && testMode != 3)
+        blitEfbRectImpl(x, y, w, h, false, false, cx0, cy0, cx1, cy1);
     if (s_flippedOnce)
         waitFlip();
     else
@@ -482,6 +605,7 @@ void clearRect(int x, int y, int w, int h) {
     const float cy1 = 1.0f - float(y) / float(EFB_H) * 2.0f, cy0 = 1.0f - float(y + h) / float(EFB_H) * 2.0f;
     setBlitVerts(cx0, cy0, cx1, cy1, 0, 0, 0, 0, z01 * 2.0f - 1.0f);
     cellGcmSetVertexProgram(g_blitVs, g_blitVsUcode);
+    g_xfVpDirty = true;
     cellGcmSetFragmentProgram(g_clearFp, g_clearFpOffset);
     static CGparameter pColor = 0;
     static bool pColorInit = false;
@@ -516,10 +640,11 @@ static void peekSnapshot(bool depth) {
     if (s_peekBuf[depth] && s_peekGen[depth] == s_efbGen) return;
     flushBatch();
     const uint32_t pitch = EFB_W * 4;
-    setBlitSurface(s_peekSurfOff[depth], pitch, EFB_W, EFB_H, false);
+    setBlitSurface(s_peekSurfOff[depth], pitch, EFB_W, EFB_H, false, true);
     setViewportFull(EFB_W, EFB_H);
     blitEfbRect(0, 0, EFB_W, EFB_H, depth, true);
     gpuFinish();
+    cacheInvalidate(s_peekBuf[depth], size_t(EFB_W) * EFB_H * 4);
     setEfbSurface();
     s_peekGen[depth] = s_efbGen;
 }
@@ -528,14 +653,134 @@ uint32_t peekColorImpl(int x, int y) {
     if (!s_ready || x < 0 || y < 0 || x >= EFB_W || y >= EFB_H) return 0;
     peekSnapshot(false);
     const uint8_t* p = s_peekBuf[0] + (size_t(y) * EFB_W + x) * 4;
-    return (uint32_t(p[3]) << 24) | (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
 
 uint32_t peekZImpl(int x, int y) {
     if (!s_ready || x < 0 || y < 0 || x >= EFB_W || y >= EFB_H) return 0xFFFFFFu;
     peekSnapshot(true);
     const uint8_t* p = s_peekBuf[1] + (size_t(y) * EFB_W + x) * 4;
-    return (uint32_t(p[0]) << 16) | (uint32_t(p[1]) << 8) | p[2];
+    return (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+}
+
+// Mean brightness (0..255) of a 16x16 grid of the EFB, for the frame trace. Unlike peekSnapshot this does not flush
+// the game's batch: it is called from inside a flush, after the draw was submitted.
+int efbBrightness(uint32_t* centre) {
+    const uint32_t pitch = EFB_W * 4;
+    setBlitSurface(s_peekSurfOff[0], pitch, EFB_W, EFB_H, false, true);
+    setViewportFull(EFB_W, EFB_H);
+    blitEfbRect(0, 0, EFB_W, EFB_H, false, true);
+    gpuFinish();
+    cacheInvalidate(s_peekBuf[0], size_t(EFB_W) * EFB_H * 4);
+    setEfbSurface();
+    s_peekGen[0] = 0xFFFFFFFFu;
+    uint32_t sum = 0;
+    for (int j = 0; j < 16; j++)
+        for (int i = 0; i < 16; i++) {
+            const int px = i * (EFB_W / 16) + 20, py = j * (EFB_H / 16) + 16;
+            const uint8_t* p = s_peekBuf[0] + (size_t(py) * EFB_W + px) * 4;
+            sum += (uint32_t(p[1]) + p[2] + p[3]) / 3;
+        }
+    if (centre) *centre = *(const uint32_t*)(s_peekBuf[0] + (size_t(240) * EFB_W + 320) * 4);
+    return int(sum / 256);
+}
+
+static void put32le(uint8_t* p, uint32_t v) {
+    p[0] = uint8_t(v), p[1] = uint8_t(v >> 8), p[2] = uint8_t(v >> 16), p[3] = uint8_t(v >> 24);
+}
+
+// Frame trace: the snapshot of the last efbBrightness call as a half-size 24-bit BMP.
+bool efbDumpBmp(const char* path) {
+    const int w = EFB_W / 2, h = EFB_H / 2, row = (w * 3 + 3) & ~3;
+    static uint8_t line[EFB_W * 2 + 4];
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    uint8_t hd[54];
+    memset(hd, 0, sizeof(hd));
+    hd[0] = 'B', hd[1] = 'M';
+    put32le(hd + 2, 54 + uint32_t(row * h));
+    put32le(hd + 10, 54);
+    put32le(hd + 14, 40);
+    put32le(hd + 18, uint32_t(w));
+    put32le(hd + 22, uint32_t(h));
+    hd[26] = 1, hd[28] = 24;
+    fwrite(hd, 1, sizeof(hd), f);
+    for (int y = h - 1; y >= 0; y--) {  // BMP rows go bottom up, bytes B,G,R; the snapshot holds A,R,G,B
+        for (int x = 0; x < w; x++) {
+            const uint8_t* p = s_peekBuf[0] + (size_t(y * 2) * EFB_W + x * 2) * 4;
+            line[x * 3] = p[3], line[x * 3 + 1] = p[2], line[x * 3 + 2] = p[1];
+        }
+        fwrite(line, 1, size_t(row), f);
+    }
+    fclose(f);
+    return true;
+}
+
+// LM_RSX_STATS=1: what the game's draws left in the EFB (16x16 grid of samples) and how many batches were drawn.
+// LM_RSX_STATS=2: draw a known magenta square (EFB px 100..200) before the snapshot. If the snapshot (and the
+// display, with LM_RSX_TEST=4) shows it, EFB writes + readback work and the game's own draws are what is invisible.
+static void probeQuad() {
+    setEfbSurface();
+    setViewportFull(EFB_W, EFB_H);
+    cellGcmSetScissor(0, 0, EFB_W, EFB_H);
+    const float cx0 = 100.0f / EFB_W * 2.0f - 1.0f, cx1 = 200.0f / EFB_W * 2.0f - 1.0f;
+    const float cy1 = 1.0f - 100.0f / EFB_H * 2.0f, cy0 = 1.0f - 200.0f / EFB_H * 2.0f;
+    setBlitVerts(cx0, cy0, cx1, cy1, 0, 0, 0, 0, 0.0f);
+    cellGcmSetVertexProgram(g_blitVs, g_blitVsUcode);
+    g_xfVpDirty = true;
+    cellGcmSetFragmentProgram(g_clearFp, g_clearFpOffset);
+    CGparameter pc = namedParam(g_clearFp, "u_color");
+    const float col[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+    if (pc) cellGcmSetFragmentProgramParameter(g_clearFp, pc, col, g_clearFpOffset);
+    cellGcmSetUpdateFragmentProgramParameter(g_clearFpOffset);
+    cellGcmSetBlendEnable(CELL_GCM_FALSE);
+    cellGcmSetDepthTestEnable(CELL_GCM_FALSE);
+    cellGcmSetDepthMask(CELL_GCM_FALSE);
+    cellGcmSetColorMask(CELL_GCM_COLOR_MASK_R | CELL_GCM_COLOR_MASK_G | CELL_GCM_COLOR_MASK_B | CELL_GCM_COLOR_MASK_A);
+    cellGcmSetColorMaskMrt(0);
+    drawBlitQuad();
+}
+
+extern "C" char* getenv(const char* name);
+bool dbgDrawMode() {
+    static int m = -1;
+    if (m < 0) { const char* e = getenv("LM_RSX_DBGDRAW"); m = (e && atoi(e)) ? 1 : 0; if (m) lm_log("[rsx] LM_RSX_DBGDRAW=1: game draws use a solid magenta fragment program"); }
+    return m != 0;
+}
+void dbgSolidFragment() {
+    cellGcmSetFragmentProgram(g_clearFp, g_clearFpOffset);
+    CGparameter pc = namedParam(g_clearFp, "u_color");
+    const float col[4] = {1.0f, 0.0f, 1.0f, 1.0f};
+    if (pc) cellGcmSetFragmentProgramParameter(g_clearFp, pc, col, g_clearFpOffset);
+    cellGcmSetUpdateFragmentProgramParameter(g_clearFpOffset);
+    cellGcmSetBlendEnable(CELL_GCM_FALSE);
+    cellGcmSetDepthTestEnable(CELL_GCM_FALSE);
+    cellGcmSetDepthMask(CELL_GCM_FALSE);
+    cellGcmSetColorMask(CELL_GCM_COLOR_MASK_R | CELL_GCM_COLOR_MASK_G | CELL_GCM_COLOR_MASK_B | CELL_GCM_COLOR_MASK_A);
+}
+
+static void efbStatsLog(int x, int y, int w, int h) {
+    { const char* e = getenv("LM_RSX_STATS"); if (e && atoi(e) == 2) probeQuad(); }
+    s_peekGen[0] = 0xFFFFFFFFu;
+    peekColorImpl(0, 0);  // takes the snapshot
+    int nonBlack = 0, fx = -1, fy = -1;
+    uint32_t fc = 0;
+    for (int j = 0; j < 16; j++)
+        for (int i = 0; i < 16; i++) {
+            const int px = i * (EFB_W / 16) + 20, py = j * (EFB_H / 16) + 16;
+            const uint32_t v = *(const uint32_t*)(s_peekBuf[0] + (size_t(py) * EFB_W + px) * 4);
+            if (v & 0x00FFFFFFu) {
+                if (!nonBlack) { fx = px; fy = py; fc = v; }
+                nonBlack++;
+            }
+        }
+    const uint32_t c0 = *(const uint32_t*)(s_peekBuf[0] + (size_t(240) * EFB_W + 320) * 4);
+    lm_log("[rsx] stats: copy rect %d,%d %dx%d; batches %u drawn %u dropped %u; EFB 16x16 grid: %d/256 non-black, first (%d,%d)=%08X, centre=%08X",
+           x, y, w, h, g_dbgFlush, g_dbgDrawn, g_dbgDropped, nonBlack, fx, fy, fc, c0);
+    lm_log("[rsx] probe px(150,150)=%08X (magenta FFFF00FF expected when LM_RSX_STATS=2)",
+           *(const uint32_t*)(s_peekBuf[0] + (size_t(150) * EFB_W + 150) * 4));
+    lm_log("[rsx] drops: scissor %u cull %u; last SCISSOR_TL %08X BR %08X GENMODE %08X", g_dbgDropScissor, g_dbgDropCull,
+           g_dbgLastTL, g_dbgLastBR, g_dbgLastGen);
 }
 
 // ------------------------------------------------------------------ device init
@@ -566,6 +811,13 @@ static bool initDisplay() {
 static bool loadShaderBin(const ShaderBin& bin, CGprogram& progOut, void** ucodeOut, bool isFp, uint32_t& offsetOut) {
     progOut = (CGprogram)(const void*)bin.start;
     if (!progOut) return false;
+    {
+        static int s_n = 0;
+        lm_log("[rsx] shader %d (%s): at %p, %u bytes, align16 %u", s_n++, isFp ? "fp" : "vp", (const void*)bin.start,
+               (unsigned)((const char*)bin.end - (const char*)bin.start), (unsigned)((uintptr_t)bin.start & 15));
+        lm_log_flush();
+        if ((const char*)bin.end - (const char*)bin.start < 64) { lm_log("[rsx]   shader binary empty: skipped"); return false; }
+    }
     cellGcmCgInitProgram(progOut);
     void* ucode = 0;
     uint32_t usize = 0;
@@ -575,9 +827,9 @@ static bool loadShaderBin(const ShaderBin& bin, CGprogram& progOut, void** ucode
         void* cpuPtr = 0;
         offsetOut = allocFixed(usize + 4096, 64, &cpuPtr);
         if (cpuPtr) memcpy(cpuPtr, ucode, usize);
-        *ucodeOut = cpuPtr;
+        if (ucodeOut) *ucodeOut = cpuPtr;  // the blit/clear/depth fragment programs are called with ucodeOut == 0
     } else {
-        *ucodeOut = ucode;
+        if (ucodeOut) *ucodeOut = ucode;
         offsetOut = 0;
     }
     return true;
@@ -585,9 +837,12 @@ static bool loadShaderBin(const ShaderBin& bin, CGprogram& progOut, void** ucode
 
 static bool gxInitDevice() {
     if (s_ready) return true;
+    lm_log("[rsx] step 1: cellGcmInit"); lm_log_flush();
     void* host = memalign(1024 * 1024, 1024 * 1024);
-    if (!host) return false;
-    if (cellGcmInit(0x10000, 1024 * 1024, host) != CELL_OK) return false;
+    if (!host) { lm_log("[rsx] memalign for the gcm io area failed"); return false; }
+    if (cellGcmInit(0x10000, 1024 * 1024, host) != CELL_OK) { lm_log("[rsx] cellGcmInit failed"); return false; }
+    if (!mainPoolInit()) return false;
+    lm_log("[rsx] step 2: display init"); lm_log_flush();
     CellGcmConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cellGcmGetConfiguration(&cfg);
@@ -598,6 +853,7 @@ static bool gxInitDevice() {
         logmsg("[rsx] display init failed");
         return false;
     }
+    lm_log("[rsx] step 3: surfaces (display %ux%u)", g_dispW, g_dispH); lm_log_flush();
     // Fixed surfaces first (below the texture bump base).
     g_efbColorPitch = (EFB_W * 4 + 63) & ~63u;
     g_efbDepthPitch = g_efbColorPitch;
@@ -608,6 +864,7 @@ static bool gxInitDevice() {
     g_dispColorOffset[1] = allocFixed(dispSize, 1024, 0);
     for (int i = 0; i < 2; i++) cellGcmSetDisplayBuffer(uint32_t(i), g_dispColorOffset[i], g_dispPitch, g_dispW, g_dispH);
 
+    lm_log("[rsx] step 4: shaders"); lm_log_flush();
     // Shaders.
     {
         uint32_t dummy = 0;
@@ -650,16 +907,14 @@ static bool gxInitDevice() {
     s_localTexBase = s_localOffset;
 
     // Main-memory buffers: blit verts (rewritten per blit), peek readback surfaces.
-    g_blitVerts = (float*)memalign(1024, 4096);
-    if (!g_blitVerts) return false;
-    if (cellGcmAddressToOffset(g_blitVerts, &g_blitVertsOffset) != CELL_OK) return false;
-    s_peekBuf[0] = (uint8_t*)memalign(1024, size_t(EFB_W) * EFB_H * 4);
-    s_peekBuf[1] = (uint8_t*)memalign(1024, size_t(EFB_W) * EFB_H * 4);
+    lm_log("[rsx] alloc blit/peek buffers"); lm_log_flush();
+    g_blitVerts = (float*)mainAlloc(size_t(kBlitSlots) * kBlitSlotBytes, 1024, &g_blitVertsOffset);
     s_peekSurfOff = (uint32_t*)malloc(2 * sizeof(uint32_t));
-    if (!s_peekBuf[0] || !s_peekBuf[1] || !s_peekSurfOff) return false;
-    cellGcmAddressToOffset(s_peekBuf[0], &s_peekSurfOff[0]);
-    cellGcmAddressToOffset(s_peekBuf[1], &s_peekSurfOff[1]);
+    s_peekBuf[0] = mainAlloc(size_t(EFB_W) * EFB_H * 4, 1024, &s_peekSurfOff[0]);
+    s_peekBuf[1] = mainAlloc(size_t(EFB_W) * EFB_H * 4, 1024, &s_peekSurfOff[1]);
+    if (!g_blitVerts || !s_peekBuf[0] || !s_peekBuf[1] || !s_peekSurfOff) { lm_log("[rsx] blit/peek buffer allocation failed"); return false; }
 
+    lm_log("[rsx] step 5: textures"); lm_log_flush();
     rsxTexInit();
     rsxWhiteTex();
     setEfbSurface();
@@ -672,14 +927,8 @@ static bool gxInitDevice() {
 
 bool initDevice() { return gxInitDevice(); }
 bool deviceReady() { return s_ready; }
-void noteWidescreen() {
-    // v1: the EFB stays 640x528 and the present letterboxes it (4:3 picture). Hor+ widening (the
-    // Xbox back end's per-draw x-map) is a later step; the game must not widen its camera here.
-    if (!s_wide) {
-        s_wide = true;
-        logmsg("[rsx] widescreen requested: letterboxed 4:3 present in v1");
-    }
-}
+float g_widescreen = 1.0f;
+bool g_shadowPass = false;
 uint32_t efbGeneration() { return s_efbGen; }
 void bumpEfbGen() { s_efbGen++; }
 
@@ -691,18 +940,14 @@ float efbScale() { return 1.0f; }
 void rendererInit(float) { rsx::initDevice(); }
 
 void textureInvalidateAll() {
-    rsx::gpuFinish();  // queued draws may still read the textures being dropped
+    // No gpuFinish here: the game invalidates every frame and waiting for the RSX each time stalled the PPU. The
+    // cache only drops textures when memory runs low (rsxTexInvalidateAll waits there), and uploads wait themselves.
     rsx::rsxTexInvalidateAll();
 }
 void textureInvalidateRange(const void* ptr, uint32_t size) { rsx::rsxTexInvalidateRange(ptr, size); }
 void textureCpuWrote(const void* ptr, uint32_t size) { rsx::rsxTexInvalidateRange(ptr, size); }
 
-// Display-list arena: disabled in v1 (runs are copied into each batch, as with SMS_XE_ARENA=0).
-bool arenaEnabled() { return false; }
-uint32_t arenaGeneration() { return 0; }
-bool arenaUpload(const uint8_t*, uint32_t, uint32_t, const uint32_t*, uint32_t, ArenaRef&) { return false; }
-void appendArena(PrimClass, uint32_t, uint32_t, const ArenaRef&, uint32_t, uint32_t, const uint8_t*) {}
-bool batchUsesArena() { return false; }
+// The display-list arena is in rsx_gx_vertices.cpp.
 bool platformGeometryShaders() { return false; }
 
 // Trace stubs (gx_trace.cpp is not part of this port).
@@ -732,22 +977,27 @@ void xeGameDisplayCopy() {}
 extern "C" {
 
 int GXPC_InitAuto(float) {
+    // Vertex arrays (and indexed matrix loads) are read straight from guest memory, which is big-endian like
+    // the PPU. The library's default reads unregistered arrays as little-endian (its x86 host), which swapped
+    // every 16-bit position, normal and texture coordinate: the mansion rooms came out as giant triangles.
+    // The Xbox 360 back end makes this same call in its own init.
+    GXPC_SetDefaultArrayBigEndian(1);
     return gx::rsx::initDevice() ? 1 : 0;
 }
 
 uint32_t GXPC_FrameCount(void) { return gx::g_displayFrames; }
 
-void GXPC_SetWidescreen(float) { gx::rsx::noteWidescreen(); }
-float GXPC_GetWidescreen(void) { return 1.0f; }
-float GXPC_ApplyWidescreen(void) { return 1.0f; }
+// Hor+: perspective draws of the whole screen are narrowed by this factor into the 640-wide EFB (loadXfState) and the
+// present stretches the EFB over 16:9; the game widens its culling to match (hle_widescreen.cpp).
+void GXPC_SetWidescreen(float w) { if (w >= 1.0f && w < 2.0f) gx::rsx::g_widescreen = w; }
+float GXPC_GetWidescreen(void) { return gx::rsx::g_widescreen; }
+float GXPC_ApplyWidescreen(void) { return gx::rsx::g_widescreen; }
 
 void GXPC_InvalidateRange(const void* ptr, uint32_t size) {
     gx::rsx::rsxTexInvalidateRange(ptr, size);
 }
 
-// Widescreen shadow pass (hle_widescreen.cpp): v1 presents a letterboxed 4:3 picture, so the
-// flag is recorded only (the Xbox back end's x-map used it to keep shadow maps un-widened).
-static bool s_shadowPass = false;
-void GXPC_SetShadowPass(int on) { s_shadowPass = on != 0; }
+// The shadow-map pass (hle_widescreen.cpp) is drawn without Hor+.
+void GXPC_SetShadowPass(int on) { gx::rsx::g_shadowPass = on != 0; }
 
 }  // extern "C"

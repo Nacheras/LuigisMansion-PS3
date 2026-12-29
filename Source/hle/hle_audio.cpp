@@ -8,6 +8,7 @@
 #include "../runtime/log.h"
 #include "hle_thread.h"
 #include "../thirdparty/sms_audio/dsp_mixer.h"
+#include "../ps3/spu_mix_ppu.h"
 
 void guest_call_args(Ctx& c, u32 fn, u32 a0, u32 a1);
 void lm_gx_written(void* p, u32 n);  // Source/gx/lm_gx_glue.cpp
@@ -115,6 +116,9 @@ HLE_FUNC(DSPSendCommands__FPUlUl) {
             port_dspmix_setup(count > 64 ? 64 : count, guest_table(voices, (count ? count : 1) * 0x180),
                               (const uint32_t*)guest_table(interp, 1024), (const uint32_t*)guest_table(afc, 64),
                               guest_table(fx, 4 * 0x20));
+            lm_spumix_setup(g_mem, kHostMemSize, lm_aram_ptr(0), 0x01000000u, count > 64 ? 64 : count,
+                            guest_table(voices, (count ? count : 1) * 0x180), (const uint32_t*)guest_table(interp, 1024),
+                            (const uint32_t*)guest_table(afc, 64), guest_table(fx, 4 * 0x20));
             lm_log("[audio] DSP setup: %u voices at %08X, tables %08X %08X, effect lines %08X", count, voices, interp, afc, fx);
             i += 5;
         } else if (op == 0x82) {
@@ -138,8 +142,10 @@ HLE_FUNC(DSPReleaseHalt__Fv) {
     if (s_voices && s_sub < s_subframes && guest_range(s_bufL, (s_sub + 1) * 160) && guest_range(s_bufR, (s_sub + 1) * 160)) {
         const u32 off = s_sub * 80 * 2;
         const u64 t0 = time_base();
-        port_dspmix_render((int16_t*)hostp(guest_addr(s_bufL) + off), (int16_t*)hostp(guest_addr(s_bufR) + off), 80,
-                           (uint16_t)s_level);
+        int16_t* const outA = (int16_t*)hostp(guest_addr(s_bufL) + off);
+        int16_t* const outB = (int16_t*)hostp(guest_addr(s_bufR) + off);
+        if (!lm_spumix_render(outA, outB, 80, (uint16_t)s_level))
+            port_dspmix_render(outA, outB, 80, (uint16_t)s_level);
         s_rendered++;
         s_mixTb += time_base() - t0;
     }
@@ -179,9 +185,14 @@ HLE_FUNC(DiplSec__FUl) { c.r[3] = 0; }
 // AI: the DMA interrupt drives JAudio's frame work; registered callback called every 5 ms block.
 HLE_FUNC(AIInit) { (void)c; }
 HLE_FUNC(AIInitDMA) { s_aiAddr = c.r[3]; s_aiLen = c.r[4] ? c.r[4] : s_aiLen; }
+extern "C" char* getenv(const char* name);  // lm_env.txt
 HLE_FUNC(AIStartDMA) {
     (void)c;
     if (s_aiRunning) return;
+    {   // Bring-up bisect: LM_NOAUDIO=1 in lm_env.txt never starts the AI DMA, so JAudio's frame callback never runs.
+        const char* e = getenv("LM_NOAUDIO");
+        if (e && e[0] == '1') { lm_log_once(0x52000000u, "[audio] LM_NOAUDIO=1: AIStartDMA ignored (no audio frames)"); return; }
+    }
     s_aiRunning = true;
     if (!s_out) s_out = lm_audio_open(32000);
     s_aiNext = time_base();
@@ -216,6 +227,8 @@ HLE_FUNC(Jac_imixcopy__FPsPsPsl) {
         return;
     }
     s_mixes++;
+    lm_spumix_wait(hostp(guest_addr(c.r[3])), n * 2);  // the SPU may still be writing these samples
+    lm_spumix_wait(hostp(guest_addr(c.r[4])), n * 2);
     hook_call_original(c, "Jac_imixcopy__FPsPsPsl");
 }
 

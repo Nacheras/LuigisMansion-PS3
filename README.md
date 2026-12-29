@@ -10,11 +10,9 @@ Xenon de Xbox 360 y el Gekko de GameCube, así que el runtime recompilado y el H
 GameCube se reutilizan tal cual; lo nuevo es la capa de plataforma PS3 (RSX, cellAudio, cellPad,
 fibras propias en asm).
 
-**Estado:** primera versión. Compila completo con el Cell SDK oficial (make y proyecto
-VS2012/SN Systems) con el juego recompilado entero enlazado, y genera `EBOOT.BIN` + PKG
-instalable. **Aún sin probar en una PS3 real**: el backend RSX es nuevo, así que la primera
-prueba en hardware puede destapar fallos de imagen/sonido que solo se ven en la consola
-(los logs `lm360.log`/`lm360_gx.log` son la vía de diagnóstico, como en Xbox).
+**Estado:** jugable en una PS3 real. Arranca, se ve en 16:9, tiene sonido, mando y partidas guardadas.
+El rendimiento es el punto pendiente: no llega a 30 fps estables y las escenas cargadas de la mansión
+bajan a unos 12-13 fps. Los cambios respecto a la primera versión están en [`CHANGELOG.md`](CHANGELOG.md).
 
 **No se incluye ningún dato del juego, y no se incluirá.** Necesitas tu propia copia:
 la versión europea, revisión 0 (*Luigi's Mansion (Europe) (En,Fr,De,Es,It)*, `GLMP01`).
@@ -22,8 +20,8 @@ Nunca compartas los archivos que genera la compilación: contienen código tradu
 
 | Xbox 360 (proyecto base) | PS3 (este repo) |
 |---|---|
-| Xenos / D3D9, shaders HLSL generados en runtime | RSX / libgcm, uber-shader Cg **precompilado** con `sce-cgc` (RSX no compila en runtime); el transform XF corre en el PPU |
-| XAudio2 | cellAudio (resample 32 → 48 kHz) |
+| Xenos / D3D9, shaders HLSL generados en runtime | RSX / libgcm: programas de fragmentos generados en ejecución y transformación de vértices en la GPU, con shaders Cg precompilados (`sce-cgc`) de apoyo |
+| XAudio2 | cellAudio (resample 32 → 48 kHz), con el mezclador en una SPU |
 | XInput | cellPad (Select+START 2 s = salir al XMB) |
 | Fibras Win32 | Fibras PPC propias en asm (`Source/ps3/fiber_switch.S`) |
 | Menú de idioma D3D | `LM_LANGUAGE` en `lm_env.txt` (sin menú en pantalla en v1) |
@@ -35,9 +33,8 @@ Nunca compartas los archivos que genera la compilación: contienen código tradu
 
 **Necesitas:**
 
-- Windows con el **Cell SDK oficial 475** (`C:\usr\local\cell`, variables `CELL_SDK`/`SCE_PS3_ROOT`)
-  o **Visual Studio 2012 + SN Systems PS3 (ProDG)** con el SDK instalado.
-- **msys64 bash** (para la vía make) y **Python 3** con `numpy` y `zstandard`
+- Windows con el **Cell SDK oficial 475** (`C:\usr\local\cell`, variables `CELL_SDK`/`SCE_PS3_ROOT`).
+- **msys64 bash** y **Python 3** con `numpy` y `zstandard`
   (`python -m pip install --user numpy zstandard`).
 - Los headers Dolphin y los símbolos, en `Reference/` (no están en el repo):
   ```sh
@@ -58,8 +55,8 @@ Nunca compartas los archivos que genera la compilación: contienen código tradu
      --names Tools/recomp/GLMP01_names.txt --hooks Tools/recomp/hooks.txt \
      --localize Tools/recomp/localize.txt --localize-all --out Builds/gen
    ```
-3. Compila — **vía make:** `cd PS3 && bash build_ps3.sh` (produce `lm_ps3.self`), o
-   **vía VS2012:** abre `PS3/LuigisMansionPS3.sln`, configuración `Release|PS3`.
+3. Compila: `cd PS3 && bash build_ps3.sh` (produce `lm_ps3.self`). El proyecto de Visual Studio 2012
+   (`PS3/LuigisMansionPS3.sln`) **no está actualizado** con los archivos nuevos; usa `make`.
 4. Empaqueta para la consola: `cd PS3 && make_pkg.bat` (usa el `fake_scetool` y el Python 2.7
    del PSDK3v2 en `C:\PSDK3v2`, ajustable con el primer argumento). Genera en `PS3/dist/`:
    - `EBOOT.BIN` — SELF *fake-signed* para copiar a mano en `USRDIR/`.
@@ -80,6 +77,7 @@ en esa misma carpeta. Detalle completo y checklist de primera prueba: [`PS3/READ
 
 **Controles:** Cruceta = A · Círculo = B · Cuadrado = X · Triángulo = Y · L1/R1 = Z ·
 L2/R2 = L/R analógicos · sticks = stick principal / C · START y SELECT = START en el juego.
+R3 guarda en el log el detalle de un fotograma (para diagnosticar fallos gráficos).
 **Select+START pulsados 2 s = salir al XMB.**
 
 **Idioma:** los cinco idiomas europeos se eligen dentro del juego. El pack en portugués de
@@ -87,19 +85,26 @@ Brasil es opcional (igual que en Xbox): genera `lang/` con `Tools/lm_language.py
 discos y pon en `lm_env.txt` la línea `LM_LANGUAGE=pt`; elige *English* en el menú del juego
 (el portugués ocupa su lugar).
 
-## Limitaciones conocidas (v1)
+**Pantalla:** 16:9 por defecto. Un archivo `lm360_43.txt` junto al `EBOOT.BIN` fuerza 4:3.
 
-- Presentación **4:3 con letterbox** en pantallas 16:9 (sin el widening Hor+ de Xbox todavía).
+**Opciones:** se ponen en `lm_env.txt`, junto al `EBOOT.BIN`. La lista está en
+[`CHANGELOG.md`](CHANGELOG.md). Con `LM_GX_THREAD=1` el dibujo usa el segundo hilo del PPU y con
+`LM_DEBUG=1` se escribe el log completo.
+
+## Limitaciones conocidas
+
+- No llega a 30 fps estables en las escenas cargadas.
 - Las texturas con mipmaps se suben **sin niveles mipmap** (posible shimmering).
 - Materiales con **más de 8 etapas TEV** se ejecutan truncados a 8 (queda en el log).
-- `GXReadPixMetric` devuelve 0; las copias EFB se escriben siempre a RAM en el acto.
+- `GXReadPixMetric` devuelve 0.
 
 ## ¿Encontraste un bug?
 
 Si algo va mal (imagen, sonido, cuelgues, tirones, controles), abre un
 [issue](../../issues/new/choose). Ayuda mucho incluir:
 
-- los ficheros **`lm360.log`** y **`lm360_gx.log`** que el juego escribe junto al `EBOOT.BIN`;
+- los ficheros **`lm360.log`** y **`lm360_gx.log`** que el juego escribe junto al `EBOOT.BIN`
+  (mejor con `LM_DEBUG=1` en `lm_env.txt`);
 - qué estabas haciendo y en qué parte del juego, y si puedes un vídeo corto o foto;
 - tu consola (modelo), CFW/HEN y cómo has instalado (PKG o carpeta).
 
@@ -107,6 +112,8 @@ Si algo va mal (imagen, sonido, cuelgues, tirones, controles), abre un
 
 - El núcleo gráfico/de audio GX proviene del port a PC/Xbox 360 de Super Mario Sunshine
   (MIT; ver `Source/thirdparty/sms_gx/LICENSE.txt` y `Source/thirdparty/sms_audio/LICENSE.txt`).
+- El ensamblador de programas de fragmentos procede de `cgcomp`, de
+  [PSL1GHT](https://github.com/ps3dev/PSL1GHT) (MIT; ver `Source/gxrsx/fpasm/LICENSE.PSL1GHT`).
 - Los nombres de símbolos vienen de la configuración del proyecto de decompilación de
   Luigi's Mansion (dominio público).
 - El texto en portugués de Brasil es obra de los autores de la traducción fan (no incluido).
@@ -124,11 +131,9 @@ with **no GameCube emulation**. The PS3's PPE is big-endian PowerPC like the Xbo
 the GameCube's Gekko, so the recompiled runtime and the GameCube SDK HLE carry over unchanged;
 what is new is the PS3 platform layer (RSX, cellAudio, cellPad, own asm fibers).
 
-**Status:** first version. It builds completely with the official Cell SDK (make and the
-VS2012/SN Systems project) with the whole recompiled game linked, and produces a fake-signed
-`EBOOT.BIN` plus an installable PKG. **Not yet tested on real hardware** — the RSX back end is
-new, so the first console run may surface graphics/audio issues only visible there
-(`lm360.log`/`lm360_gx.log` are the diagnosis path, as on Xbox 360).
+**Status:** playable on a real PS3: it boots, runs in 16:9, and has sound, controls and saves.
+Performance is the open issue: it does not hold 30 fps, and busy mansion scenes drop to about
+12-13 fps. Changes since the first version are listed in [`CHANGELOG.md`](CHANGELOG.md) (Spanish).
 
 **No game data is included, and none will be.** You need your own copy: the European release,
 revision 0 (*Luigi's Mansion (Europe) (En,Fr,De,Es,It)*, `GLMP01`). Never share the files the
@@ -136,29 +141,28 @@ build produces: they contain code translated from the game.
 
 ### Building it yourself
 
-**You need:** Windows with the official **Cell SDK 475** (`CELL_SDK`/`SCE_PS3_ROOT` set) or
-**Visual Studio 2012 + SN Systems PS3 (ProDG)**; msys64 bash (make route); Python 3 with
-`numpy`/`zstandard`; the Dolphin headers and symbols under `Reference/` (clone
+**You need:** Windows with the official **Cell SDK 475** (`CELL_SDK`/`SCE_PS3_ROOT` set); msys64
+bash; Python 3 with `numpy`/`zstandard`; the Dolphin headers and symbols under `Reference/` (clone
 `EduDicaseGameplay/sms-xenon-languages` and `rob646464/luigis-mansion-recompiled` there); and
 your own European rev0 disc image (`.rvz`/`.iso`).
 
 **Steps:** extract the disc (`Tools/rvz_extract.py` → `GameData/GLMP01_rev0`), generate the
-recompiled code (`Tools/recomp/ppc_recomp.py` → `Builds/gen`; the same output serves Xbox 360
-and PS3), then build with `cd PS3 && bash build_ps3.sh` or open
-`PS3/LuigisMansionPS3.sln` (`Release|PS3`). Run `PS3/make_pkg.bat` to produce `dist/EBOOT.BIN`
-(fake-signed SELF) and `dist/LuigisMansionPS3.pkg` (~294 MB, self-contained: executable plus
-the whole game under `USRDIR/sys` + `USRDIR/files`). Install from the XMB
+recompiled code (`Tools/recomp/make_hooks.py`, then `ppc_recomp.py` → `Builds/gen`; full commands
+in the Spanish section), then build with `cd PS3 && bash build_ps3.sh`. The VS2012 project is
+**not up to date** with the new files. Run `PS3/make_pkg.bat` to produce `dist/EBOOT.BIN`
+(fake-signed SELF) and `dist/LuigisMansionPS3.pkg` (~294 MB, self-contained). Install from the XMB
 (*Install Package Files*) or copy the folder to `/dev_hdd0/game/LM3600001/USRDIR/`.
-Full details and the first-boot checklist: [`PS3/README.md`](PS3/README.md).
+More details: [`PS3/README.md`](PS3/README.md).
 
 **Controls:** Cross = A · Circle = B · Square = X · Triangle = Y · L1/R1 = Z · L2/R2 = analog
 L/R · sticks = main stick / C-stick · START and SELECT = in-game START. **Select+START held
-for 2 s exits to the XMB.** The five European languages are chosen inside the game; the optional
-Brazilian Portuguese pack is selected with `LM_LANGUAGE=pt` in `lm_env.txt` (no on-screen menu in v1).
+for 2 s exits to the XMB.** R3 writes one frame's drawing details to the log. The picture is
+16:9 unless a `lm360_43.txt` file sits next to `EBOOT.BIN`. The five European languages are chosen inside the game; the optional
+Brazilian Portuguese pack is selected with `LM_LANGUAGE=pt` in `lm_env.txt`. `LM_GX_THREAD=1`
+draws on the PPU's second hardware thread; `LM_DEBUG=1` writes the full log.
 
-**Known v1 limitations:** 4:3 letterboxed presentation on 16:9 displays (no Hor+ widening yet);
-GX mipmaps uploaded as level 0 only; materials with more than 8 TEV stages truncated to 8;
-`GXReadPixMetric` returns 0; EFB copies always write back to RAM immediately.
+**Known limitations:** no stable 30 fps in busy scenes; GX mipmaps uploaded as level 0 only;
+materials with more than 8 TEV stages truncated to 8; `GXReadPixMetric` returns 0.
 
 ### Found a bug?
 
@@ -169,7 +173,8 @@ your console model + CFW/HEN + install method (PKG or folder).
 ### Credits
 
 The GX graphics/audio core comes from the Super Mario Sunshine PC/Xbox 360 port (MIT, see
-`Source/thirdparty/sms_gx/LICENSE.txt` and `Source/thirdparty/sms_audio/LICENSE.txt`). Symbol
+`Source/thirdparty/sms_gx/LICENSE.txt` and `Source/thirdparty/sms_audio/LICENSE.txt`). The fragment
+program assembler comes from PSL1GHT's `cgcomp` (MIT, `Source/gxrsx/fpasm/LICENSE.PSL1GHT`). Symbol
 names come from the Luigi's Mansion decompilation project's configuration (public domain). The
 Brazilian Portuguese text is the work of the fan-translation authors (not included).
 

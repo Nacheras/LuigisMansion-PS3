@@ -20,14 +20,16 @@ struct atomic {
     volatile T _v;
     atomic() : _v(T()) {}
     explicit atomic(T v) : _v(v) {}
-    void store(T v, memory_order) {
-        __sync_synchronize();
+    // Relaxed accesses are plain ones: a "sync" costs hundreds of cycles, and the GX core reads one of these for
+    // every 4 KiB page of a texture or vertex array it checks (gx_fifo.cpp unwrittenSince), for every draw.
+    void store(T v, memory_order order) {
+        if (order != memory_order_relaxed) __sync_synchronize();
         _v = v;
     }
     void store(T v) { store(v, memory_order_seq_cst); }
-    T load(memory_order) const {
+    T load(memory_order order) const {
         T v = _v;
-        __sync_synchronize();
+        if (order != memory_order_relaxed) __sync_synchronize();
         return v;
     }
     T load() const { return load(memory_order_seq_cst); }
