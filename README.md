@@ -43,6 +43,8 @@ Nunca compartas los archivos que genera la compilación: contienen código tradu
   ```
 - Tu imagen del disco europeo rev0 (`.rvz` o `.iso`).
 
+El archivo `Compilar.bat` lo automatiza todo, al ejecutarlo compila el PKG directamente, sino se puede compilar paso a paso desde la línea de comandos siguiendo estos pasos:
+
 **Pasos** (desde la raíz del repo):
 
 1. Extrae tu disco:
@@ -145,6 +147,8 @@ build produces: they contain code translated from the game.
 bash; Python 3 with `numpy`/`zstandard`; the Dolphin headers and symbols under `Reference/` (clone
 `EduDicaseGameplay/sms-xenon-languages` and `rob646464/luigis-mansion-recompiled` there); and
 your own European rev0 disc image (`.rvz`/`.iso`).
+
+`Compilar.bat` file automates everything; running it compiles the PKG directly. Alternatively, you can compile it step-by-step from the command line by following these steps:
 
 **Steps:** extract the disc (`Tools/rvz_extract.py` → `GameData/GLMP01_rev0`), generate the
 recompiled code (`Tools/recomp/make_hooks.py`, then `ppc_recomp.py` → `Builds/gen`; full commands
