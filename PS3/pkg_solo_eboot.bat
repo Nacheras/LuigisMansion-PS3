@@ -49,6 +49,13 @@ if exist PIC1.PNG (
   echo AVISO: no hay PS3\PIC1.PNG, el PKG no lleva fondo.
 )
 
+rem lm_env.txt (opciones del juego): se usa PS3\lm_env.txt si existe; si no, se crea uno
+if exist lm_env.txt (
+  copy /y lm_env.txt dist\upd\USRDIR\lm_env.txt >nul
+) else (
+  >dist\upd\USRDIR\lm_env.txt echo LM_GX_THREAD=1
+)
+
 echo == PKG ==
 "%PY%" "%BIN%\pkg.py" --contentid %CID% dist\upd\ dist\LM_update.pkg
 if errorlevel 1 goto fallo

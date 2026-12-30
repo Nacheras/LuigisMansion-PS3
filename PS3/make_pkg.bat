@@ -47,6 +47,13 @@ if not exist dist\pkg\USRDIR\EBOOT.BIN exit /b 1
 echo == PARAM.SFO ==
 "%PY%" "%BIN%\sfo.py" --title "Luigi's Mansion" --appid LM3600001 -f sfo.xml dist\pkg\PARAM.SFO || exit /b 1
 
+rem lm_env.txt (opciones del juego): se usa PS3\lm_env.txt si existe; si no, se crea uno
+if exist lm_env.txt (
+  copy /y lm_env.txt dist\pkg\USRDIR\lm_env.txt >nul
+) else (
+  >dist\pkg\USRDIR\lm_env.txt echo LM_GX_THREAD=1
+)
+
 echo == game files into the PKG ==
 if not exist "%~dp0..\GameData\GLMP01_rev0\sys\main.dol" (
   echo GameData\GLMP01_rev0 not found: extract your disc first with Tools\rvz_extract.py.
