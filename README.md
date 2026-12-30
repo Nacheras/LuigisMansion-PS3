@@ -41,7 +41,7 @@ Nunca compartas los archivos que genera la compilación: contienen código tradu
   git clone https://github.com/EduDicaseGameplay/sms-xenon-languages Reference/sms-xenon-languages
   git clone https://github.com/rob646464/luigis-mansion-recompiled Reference/LuigisMansionPC
   ```
-- Tu imagen del disco europeo rev0 (`.rvz` o `.iso`).
+- Tu imagen del disco europeo rev0 (`.rvz`).
 
 El archivo `Compilar.bat` lo automatiza todo, al ejecutarlo compila el PKG directamente, sino se puede compilar paso a paso desde la línea de comandos siguiendo estos pasos:
 
@@ -146,7 +146,7 @@ build produces: they contain code translated from the game.
 **You need:** Windows with the official **Cell SDK 475** (`CELL_SDK`/`SCE_PS3_ROOT` set); msys64
 bash; Python 3 with `numpy`/`zstandard`; the Dolphin headers and symbols under `Reference/` (clone
 `EduDicaseGameplay/sms-xenon-languages` and `rob646464/luigis-mansion-recompiled` there); and
-your own European rev0 disc image (`.rvz`/`.iso`).
+your own European rev0 disc image (`.rvz`).
 
 `Compilar.bat` file automates everything; running it compiles the PKG directly. Alternatively, you can compile it step-by-step from the command line by following these steps:
 
