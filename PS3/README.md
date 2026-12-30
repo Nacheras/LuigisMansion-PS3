@@ -9,34 +9,29 @@ tal cual. Lo nuevo es la capa de plataforma PS3:
 | Pieza Xbox 360 | Equivalente PS3 |
 |---|---|
 | `Source/xbox360/main360.cpp` (XDK, `game:\`) | `Source/ps3/main_ps3.cpp` (Cell SDK, raíz `/dev_hdd0/game/LM3600001/USRDIR`) |
-| Xenos/D3D9 (`xe_gx_*`, HLSL generado en runtime) | **RSX/libgcm** (`Source/gxrsx`): el transform XF corre en el PPU y el TEV es un *uber-shader* Cg precompilado con `sce-cgc` (RSX no compila shaders en runtime) |
-| XAudio2 (`audio360.cpp`) | `cellAudio` (`Source/ps3/audio_ps3.cpp`), con resample 32→48 kHz |
+| Xenos/D3D9 (`xe_gx_*`, HLSL generado en runtime) | **RSX/libgcm** (`Source/gxrsx`): programas de fragmentos generados en ejecución para el TEV y transformación de vértices en la GPU, con shaders Cg precompilados (`sce-cgc`) de apoyo |
+| XAudio2 (`audio360.cpp`) | `cellAudio` (`Source/ps3/audio_ps3.cpp`), con resample 32→48 kHz y el mezclador en una SPU |
 | XInput (`hle_card_pad.cpp`) | `cellPad` (misma rama con `LM_PS3`) |
 | Fibras Win32 (`CreateFiber`) | Fibras propias en asm PPE (`Source/ps3/fiber_switch.S`) |
 | `XShowMessageBoxUI` (idioma) | `LM_LANGUAGE` en `lm_env.txt` (`Source/ps3/lm_language_ps3.cpp`) |
 
-## Estado (v1)
+## Estado
 
-- Compila y enlaza completo con el Cell SDK oficial 475 (`ppu-lv2-gcc`, make y proyecto VS2012).
-- Backend RSX completo sobre el núcleo `sms_gx` (FIFO/TEV de `platform/gx`): EFB 640×528
-  color+profundidad, copias EFB→RAM con texturas registradas, present con flip, peeks,
-  clears, indirect texturing, fog y alpha-test.
-- **Sin probar aún en una PS3 real** (ni en RPCS3): es la primera versión del backend RSX.
-  Ver la checklist de primera prueba al final.
+- Funciona en una PS3 real: imagen en 16:9 (Hor+), sonido, mando y partidas guardadas.
+- Compila con `make` y el Cell SDK oficial 475. El proyecto de Visual Studio 2012 **no está
+  actualizado** con los archivos nuevos.
+- Cambios respecto a la primera versión: [`../CHANGELOG.md`](../CHANGELOG.md).
 
-Limitaciones conocidas de esta primera versión:
+Limitaciones conocidas:
 
-- **Presentación 4:3 con letterbox** en pantalla 16:9 (el EFB se queda en 640×528; el
-  widening Hor+ de Xbox es un paso posterior).
+- No llega a 30 fps estables: las escenas cargadas de la mansión bajan a unos 12-13 fps.
 - Texturas GX con mipmaps se suben **sin niveles mipmap** (nivel 0; posible shimmering).
 - Materiales con **más de 8 etapas TEV** se ejecutan truncados a 8 (log `[rsx] ... stages`).
 - `GXReadPixMetric` devuelve 0 (sin uso en Luigi's Mansion).
-- Las copias EFB se escriben siempre a RAM en el acto (el backend Xbox lo difiere).
 
 ## Requisitos
 
-- **Cell SDK oficial** (`C:\usr\local\cell`, `CELL_SDK`/`SCE_PS3_ROOT` configurados) o, para la
-  vía Visual Studio, **VS2012 + SN Systems PS3 (ProDG)**.
+- **Cell SDK oficial** (`C:\usr\local\cell`, `CELL_SDK`/`SCE_PS3_ROOT` configurados) y **msys64 bash**.
 - El árbol staged del port de Sunshine para los headers Dolphin (igual que el build de Xbox):
   ```sh
   git clone https://github.com/EduDicaseGameplay/sms-xenon-languages Reference/sms-xenon-languages
@@ -61,26 +56,15 @@ python Tools/recomp/ppc_recomp.py --dol GameData/GLMP01_rev0/sys/main.dol \
 
 ## Compilar
 
-### Opción A — make (msys64 bash)
+En msys64 bash:
 
 ```sh
 cd PS3
 bash build_ps3.sh        # o directamente: CELL_SDK=/C/usr/local/cell make -j4
 ```
 
-Produce `lm_ps3.self`. Los shaders Cg se compilan offline con `sce-cgc` y se embeben con
-`objcopy -I binary` (`build_shaders.sh`) — ninguna compilación de shaders ocurre en la consola.
-
-### Opción B — Visual Studio 2012 + SDK oficial
-
-Abrir `LuigisMansionPS3.sln`, configuración **Release|PS3** (toolset GCC del SDK; SN Systems
-debe estar instalado para que VS muestre la plataforma PS3). El pre-build ejecuta
-`build_shaders.bat` (sce-cgc + objcopy + ensamblado de `fiber_switch.S`).
-
-> Nota: verificado compilando todas las unidades con MSBuild; el paso de link con el linker SN
-> (`ps3ppuld64`) aborta en *este* entorno VS2022-hospedando-targets-V110 (el linker funciona
-> standalone y el link GNU de la opción A enlaza limpio). En VS2012 nativo es el combo soportado
-> de los samples del SDK — si al enlazar fallara allí, la opción A sigue siendo válida.
+Produce `lm_ps3.self`. Los shaders Cg de apoyo se compilan con `sce-cgc` y se embeben con
+`objcopy -I binary`; el `Makefile` compila también el programa de SPU del mezclador de audio.
 
 ## Instalar en la PS3 (CFW/HEN)
 
@@ -102,6 +86,14 @@ del PSDK3v2 en `C:\PSDK3v2`, ajustable con el primer argumento):
 make_pkg.bat
 ```
 
+**Icono y fondo del XMB** (opcionales): pon estos archivos en la carpeta `PS3/` antes de
+empaquetar. Sin `ICON0.PNG` se usa el icono por defecto del PSDK3v2.
+
+| Archivo | Tamaño | Qué es |
+|---|---|---|
+| `ICON0.PNG` | 320×176 | Icono del juego |
+| `PIC1.PNG` | 1920×1080 | Imagen de fondo al seleccionar el juego |
+
 Genera en `dist/`:
 
 - **`EBOOT.BIN`** — SELF *fake-signed* (tipo APP) para copiar a mano en `USRDIR/` (FTP/multiman).
@@ -115,12 +107,11 @@ Genera en `dist/`:
 
 1. **Arranque:** `lm360.log` debe llegar a `[boot] FST ...; entering ...` sin `[fatal]`.
    Si hay fatal, el log y `lm360_gx.log` son el diagnóstico (como en Xbox).
-2. **Imagen:** título en 4:3 con letterbox. Si se ve negro o corrupto, revisar en orden:
-   superficies EFB → ubershader (etapas TEV) → transform de vértices (projection/viewport).
-   `SMS_XE_DEBUG` no aplica aquí; activa `LM_TRACE` solo para bring-up.
+2. **Imagen:** título en 16:9. Un archivo `lm360_43.txt` junto al `EBOOT.BIN` fuerza 4:3.
+   Para diagnosticar fallos, pon `LM_DEBUG=1` en `lm_env.txt`.
 3. **Controles PS3:** Cruceta = botón A (abajo), Círculo = B, Cuadrado = X, Triángulo = Y,
    L1/R1 = Z, L2/R2 = L/R (analógicos), sticks = principal/C, Start o Select en el juego =
-   START. **Select+START 2 s** = salir al XMB.
+   START. **Select+START 2 s** = salir al XMB. R3 guarda en el log el detalle de un fotograma.
 4. **Audio:** 32 kHz del juego resampleado a 48 kHz; si no suena, mirar `[audio]` en el log.
 5. **Guardado:** el juego crea `saves/card_a/*.gci` (se puede copiar a Dolphin y de vuelta).
 6. **Idioma:** `lm_env.txt` con `LM_LANGUAGE=pt` para el pack PT-BR (carpeta `lang/pt/`,

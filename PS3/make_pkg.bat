@@ -2,6 +2,7 @@
 rem Build dist\EBOOT.BIN (fake-signed SELF, for manual USRDIR installs) and
 rem dist\LuigisMansionPS3.pkg (installable from XMB > Install Package Files on CFW/HEN).
 rem Uses PSDK3v2's fake_scetool + Python 2.7 sfo.py/pkg.py (the classic homebrew PKG recipe).
+rem XMB art: ICON0.PNG (320x176) and PIC1.PNG (background, 1920x1080) are taken from this PS3 folder if present.
 rem Usage: make_pkg.bat [psdk3v2_dir]   (default C:\PSDK3v2). Run from the PS3 folder.
 setlocal
 set PSDK3V2=%~1
@@ -17,7 +18,18 @@ if not exist lm_ps3.elf (
   exit /b 1
 )
 if not exist dist\pkg\USRDIR mkdir dist\pkg\USRDIR
-copy /y "%BIN%\ICON0.PNG" dist\pkg\ICON0.PNG >nul
+if exist "%~dp0ICON0.PNG" (
+  copy /y "%~dp0ICON0.PNG" dist\pkg\ICON0.PNG >nul
+) else (
+  echo PS3\ICON0.PNG not found: using the default PSDK3v2 icon.
+  copy /y "%BIN%\ICON0.PNG" dist\pkg\ICON0.PNG >nul
+)
+if exist dist\pkg\PIC1.PNG del /q dist\pkg\PIC1.PNG
+if exist "%~dp0PIC1.PNG" (
+  copy /y "%~dp0PIC1.PNG" dist\pkg\PIC1.PNG >nul
+) else (
+  echo PS3\PIC1.PNG not found: the PKG has no background.
+)
 
 echo == strip ELF ==
 set SDK=%SCE_PS3_ROOT%
